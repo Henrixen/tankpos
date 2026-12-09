@@ -263,10 +263,10 @@ function RegionCell({value,onSave,row,col,maxCol}){
    {edit&&<div onMouseDown={e=>e.preventDefault()} onClick={e=>e.stopPropagation()} style={{position:"absolute",left:8,top:"calc(100% - 1px)",zIndex:99999,minWidth:"calc(100% - 16px)",width:180,background:"#071223",border:"1px solid "+C.bd,borderRadius:5,padding:3,boxShadow:"0 8px 25px rgba(0,0,0,.65)",overflow:"visible"}}>{matches.map((r,i)=><div key={r} onMouseEnter={()=>setActiveIdx(i)} onMouseDown={e=>{e.preventDefault();e.stopPropagation();commit(r)}} style={{padding:"5px 7px",fontSize:11,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap",background:i===activeIdx?"rgba(58,130,246,.18)":r===value?"rgba(58,130,246,.12)":"transparent",color:i===activeIdx?"#79c0ff":r===value?"#79c0ff":C.tx}}>{r}</div>)}</div>}
  </td>;
 }
-function cargoAuditEditor(session,legacy){
+function cargoAuditEditor(session){
  const user=session?.user;
  const usable=value=>{const text=String(value??"").trim();return text&&!/^(unknown|null|undefined)$/i.test(text)?text:"";};
- return usable(user?.name)||usable(user?.initials)||usable(legacy)||"Unidentified editor";
+ return usable(user?.name)||usable(user?.initials);
 }
 function cargoAuditChange(entry){
  const key=String(entry.field||"").trim();
@@ -330,6 +330,7 @@ function InlineCargoAddRow({shown,onSave,onClose}){
       if(!row.intelligence)row.intelligence=null;
       const result=await onSave(row);
       if(result?.error)throw result.error;
+      if(result===false)throw new Error("Cargo was not saved");
       onClose();
     }catch(e){setError(e?.message||"Unable to save cargo");}
     finally{setSaving(false);}
@@ -401,7 +402,7 @@ export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTo
    });
    return()=>{active=false};
  },[]);
- const qfUser=localStorage.getItem("signal_user")||"H";
+ const qfUser=String(getBrokerSession()?.user?.initials||"unidentified").trim().toUpperCase();
  const defaults=["status","ex_region","to_region","p_and_c","intelligence","vessel","charterer","qty","cargo","load","disch","from","to","freight","comment","tag","updated"];
  const colsKeyFor=part=>"signal_qf_visible_columns_"+qfUser+"_"+part;
  const readCols=part=>{
@@ -491,7 +492,7 @@ export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTo
   const auditLoaded=useRef(new Set());
   async function showAudit(id){
     setHoverRowId(id);
-    if(auditLoaded.current.has(id))return;
+    setAuditError(false); // Reload each hover to show edits made in other tabs.
     const {data,error}=await supabase.from("cargoes_audit").select("editor,field,old_value,new_value,changed_at").eq("cargo_id",String(id)).order("changed_at",{ascending:false}).limit(12);
     if(error){setAuditError(true);return;}
     auditLoaded.current.add(id);setAuditRows(p=>({...p,[id]:data||[]}));
@@ -499,9 +500,11 @@ export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTo
   const updateWithAudit=async(id,field,value)=>{
     const before=cargoes.find(c=>String(c.id)===String(id));
     if(!before||String(before[field]??"")===String(value??""))return;
-    let legacyEditor="";try{legacyEditor=localStorage.getItem("signal_user")||"";}catch{}
-    const editor=cargoAuditEditor(getBrokerSession(),legacyEditor);
-    const result=await onUpdateC(id,field,value);if(result===false)return false;
+    if(["entered_by","added","id"].includes(field))return false;
+    const session=getBrokerSession();
+    const editor=cargoAuditEditor(session);
+    if(!session?.token||!editor){window.alert("Please log in again before editing cargoes.");return false;}
+    const result=await onUpdateC(id,field,value);if(result===false||result?.error)return false;
     const {error}=await supabase.from("cargoes_audit").insert({cargo_id:String(id),editor,field,old_value:String(before[field]??""),new_value:String(value??"")});
     if(error){console.error("Cargo audit save failed",error);setAuditError(true)}
     else{auditLoaded.current.delete(id);setAuditRows(p=>({...p,[id]:[{editor,field,old_value:String(before[field]??""),new_value:String(value??""),changed_at:new Date().toISOString()},...(p[id]||[])].slice(0,12)}));}

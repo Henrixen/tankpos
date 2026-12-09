@@ -93,8 +93,9 @@ function ParsePanel({vessels,cargoes,onAddVessels,onAddCargoes,lockedMode,vessel
           return {id:"xls-"+Date.now()+"-"+idx+"-"+Math.random().toString(36).slice(2,5),charterer:String(r[cCharterer]||"").trim(),vessel,qty:fmtQ(r[cQty]),cargo:String(r[cProduct]||"").trim().toUpperCase(),load:String(r[cLoad]||"").trim(),disch:String(r[cDisch]||"").trim(),from:ls,to:le,freight:String(r[cFreight]||"").trim(),comment:String(r[cComment]||"").trim(),status,updated:addedAt};
         }).filter(r=>r.charterer||r.vessel||r.load);
         if(!parsed.length){setStatus({t:"error",m:"No cargo rows found. Check column headers."});return;}
-        const lk=onAddCargoes(parsed.map(row=>normalizeCargoEntry(row)));
-        setStatus({t:"success",m:"✓ "+parsed.length+" fixtures imported from "+rows.length+" rows"+(lk?", "+lk+" pos updated":"")});
+        const saved=await onAddCargoes(parsed.map(row=>normalizeCargoEntry(row)));
+        if(saved===false)throw new Error("Cargo import was not saved");
+        setStatus({t:"success",m:"✓ "+(typeof saved==="number"?saved:parsed.length)+" fixtures imported from "+rows.length+" rows"});
       }
     }catch(e){setStatus({t:"error",m:"Import error: "+e.message});}finally{parseLock.current=false;setBusy(false);}
   }

@@ -13,7 +13,14 @@ import {mapBrokerPosition as mapPositionBase,applyBrokerOverride as applyOverrid
 import {dedupePositions,positionEditor,selectPositionOverrides} from "./PositionHistory";
 const mapBrokerPosition=r=>({...mapPositionBase(r),entered_by:r.entered_by||null});
 const applyBrokerOverride=(v,o)=>{const merged=applyOverrideBase(v,o);const source=v._brokerSource||{};const baseTime=source.updated_at||v._brokerSourceUpdatedAt||v.updatedAt||"";const positionTime=o?.position_updated_at;return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:positionTime&&Date.parse(positionTime)>Date.parse(baseTime||"1970-01-01")?positionTime:baseTime,entered_by:o?.entered_by||v.entered_by||null};};
-const normaliseCargo=r=>({...normaliseCargoBase(r),_brokerRaw:{...r}});
+const normaliseCargo=r=>({...r,...normaliseCargoBase(r),entered_by:r.entered_by??null,_brokerRaw:{...r}});
+// Identity is tab-local. Never trust parser metadata or shared localStorage.
+function requireCargoSession(){
+  const session=getBrokerSession();
+  const initials=String(session?.user?.initials||"").trim().toUpperCase();
+  if(!session?.token||!initials)throw new Error("Please log in again before saving cargoes.");
+  return {session,initials};
+}
 
 // One display format for manual, parsed and external position dates.
 function positionDateDisplay(value){
@@ -282,6 +289,9 @@ export default function TankPos(){
   const cargoCellQueueRef=useRef(new Map());
   const cargoCellVersionRef=useRef(new Map());
   const updateC=useCallback((id,field,value)=>{
+    if(["entered_by","added","id"].includes(field))return Promise.resolve(false);
+    let currentSession;
+    try{currentSession=requireCargoSession().session;}catch(error){alert(error.message);return Promise.resolve(false);}
     const key=String(id)+":"+field;
     // Clearing a cell is an intentional edit. Nullable typed columns need SQL NULL,
     // not an empty string (which Postgres rejects for dates / constrained fields).
@@ -304,9 +314,9 @@ export default function TankPos(){
     const queued=cargoCellQueueRef.current.has(key);
     const preceding=cargoCellQueueRef.current.get(key)||Promise.resolve();
     const task=preceding.catch(()=>{}).then(async()=>{
-      const currentSession=getBrokerSession();if(!currentSession)throw new Error("Please log in again before saving.");
       const endWrite=beginBrokerWrite();
       try{
+        if(getBrokerSession()?.token!==currentSession.token)throw new Error("Broker session changed. Please retry the edit.");
         let expected=(queued&&ownCargoAcks.current.has(key)?ownCargoAcks.current.get(key):baseRow?._brokerRaw?.[field])??null;
         let result=await brokerRpc("broker_cargo_patch",{p_token:currentSession.token,p_id:String(id),p_field:field,p_value:dbValue,p_expected:expected});
         while(result?.conflict){
@@ -422,15 +432,16 @@ export default function TankPos(){
   }, [addVessels]);
 
   const addCargoes=useCallback(async(parsed)=>{
+    const {initials}=requireCargoSession();
     const stamped=parsed.map((f,i)=>({
       ...f,
-      entered_by:f.entered_by||(localStorage.getItem("signal_user")||"H"),
+      entered_by:initials,
       id:f.id||("c_"+Date.now()+"_"+i+"_"+Math.random().toString(36).slice(2,6)),
       updated:new Date().toISOString(),
     }));
     if(!stamped.length)return 0;
     const rows=stamped.map(c=>({...c,intelligence:c.intelligence||null,from:toISODate(c.from),to:toISODate(c.to)}));
-    const {data,error}=await supabase.from("cargoes").upsert(rows,{onConflict:"id"}).select("*");
+    const {data,error}=await supabase.from("cargoes").insert(rows).select("*");
     if(error||!data?.length){
       const message=error?.message||"Supabase did not confirm any saved cargo rows.";
       console.error("Cargo import NOT saved",error,rows);
@@ -475,14 +486,15 @@ export default function TankPos(){
     if(error) console.error("Add vessel error:",error);
   },[vesselDB]);
   const addC=useCallback(async(c)=>{
+    const {initials}=requireCargoSession();
     const row={...c,
-      entered_by:c.entered_by||(localStorage.getItem("signal_user")||"H"),
+      entered_by:initials,
       id:c.id||("c_"+Date.now()+"_"+Math.random().toString(36).slice(2,6)),
       updated:c.updated||new Date().toISOString(),
       intelligence:c.intelligence||null,
       from:toISODate(c.from),to:toISODate(c.to)
     };
-    const {data,error}=await supabase.from("cargoes").upsert([row],{onConflict:"id"}).select("*");
+    const {data,error}=await supabase.from("cargoes").insert([row]).select("*");
     if(error||!data?.length){
       const message=error?.message||"Supabase did not confirm the new cargo.";
       console.error("New cargo NOT saved",error,row);
