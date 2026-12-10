@@ -1538,7 +1538,7 @@ function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onUpdateV,onRenam
   // in this component was actually calling it — meaning manually pasted/parsed
   // positions never got spec enrichment (DWT/built/coating/etc) because the
   // lookup table was always empty. Load it once on mount instead.
-  useEffect(()=>{ if(!vesselDBLoaded && !vesselDBLoading && onLoadVesselDB) onLoadVesselDB(); },[]);
+  // TankPos owns the vessel master startup load; do not issue a duplicate request here.
 
 
 
@@ -1588,6 +1588,9 @@ function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onUpdateV,onRenam
   },[unlocked]);
   // ────────────────────────────────────────────────────────────────────────
   const [tab,setTab]=useState(()=>guestMode?"pos":"pos");
+  // Mount expensive tabs on first visit, then retain their state when switching away.
+  const [visitedHeavyTabs,setVisitedHeavyTabs]=useState(()=>new Set());
+  useEffect(()=>{if(tab==="fix"||tab==="fleet")setVisitedHeavyTabs(prev=>prev.has(tab)?prev:new Set([...prev,tab]));},[tab]);
   const [dashboardFixingImport,setDashboardFixingImport]=useState(null);
   const handleImportFixingWindow=useCallback(payload=>{
     setDashboardFixingImport({...payload,requestId:`${Date.now()}-${Math.random().toString(36).slice(2)}`});
@@ -4310,9 +4313,11 @@ const filtV=useMemo(()=>{
             <Suspense fallback={<TabFallback/>}><ClientsTab/></Suspense>
           </div>
         )}
+        {(tab==="fix"||visitedHeavyTabs.has("fix"))&&(
         <div style={{overflowX:"auto",WebkitOverflowScrolling:"touch",display: tab==="fix" ? "block" : "none"}}>
           <Suspense fallback={<TabFallback/>}><FixingTab vessels={vessels}/></Suspense>
         </div>
+        )}
 
         {/* ── TIME CHARTER ── */}
 {tab==="tcv"&&(
@@ -4353,9 +4358,11 @@ const filtV=useMemo(()=>{
         {tab==="vessels"&&(
           <Suspense fallback={<TabFallback/>}><VesselUploader/></Suspense>
         )}
+        {(tab==="fleet"||visitedHeavyTabs.has("fleet"))&&(
         <div style={{display: tab==="fleet" ? "block" : "none"}}>
           <Suspense fallback={<TabFallback/>}><FleetTab/></Suspense>
         </div>
+        )}
         {tab==="newbuilds"&&(
           <Suspense fallback={<TabFallback/>}><NewbuildsTab/></Suspense>
         )}

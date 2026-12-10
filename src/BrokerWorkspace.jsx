@@ -185,6 +185,9 @@ export function useBrokerLiveData(onCargo,onPositions,onReconnect){
   if(!current)return;
   let stopped=false,timer,retryTimer,catchupTimer,busy=false,catching=false,connected=false,needsReconcile=true,failures=0,catchupFailures=0,dataError='',catchupError='';
   const cargo=new Map(),positions=new Map();
+  // Realtime stays subscribed on ordinary browser tab switches.
+  const VISIBILITY_CATCHUP_MS=5*60*1000;
+  let hiddenAt=document.visibilityState==='hidden'?Date.now():null;
   const status=()=>{if(stopped)return;liveState=!connected?'Reconnecting':dataError?'Sync retry: '+dataError:catchupError?'Live · catch-up retry':'Live';emit();};
   // A bounded batch window: more events do not keep postponing an existing batch.
   const schedule=()=>{if(stopped||timer)return;timer=setTimeout(()=>{timer=null;pump();},120);};
@@ -222,7 +225,14 @@ export function useBrokerLiveData(onCargo,onPositions,onReconnect){
    if(stopped)return;connected=state==='SUBSCRIBED';
    if(connected){needsReconcile=true;catchupFailures=0;schedule();scheduleCatchup();}status();
   });
-  const visible=()=>{if(document.visibilityState==='visible'){needsReconcile=true;catchupFailures=0;scheduleCatchup();schedule();}};
+  const visible=()=>{
+   if(document.visibilityState!=='visible'){hiddenAt=Date.now();return;}
+   const away=hiddenAt===null?0:Date.now()-hiddenAt;hiddenAt=null;
+   if(away>=VISIBILITY_CATCHUP_MS||needsReconcile||!connected||catchupError||dataError){
+    needsReconcile=true;catchupFailures=0;scheduleCatchup();
+   }
+   schedule(); // always apply queued realtime events on return
+  };
   const flush=()=>{schedule();if(needsReconcile)scheduleCatchup();};
   document.addEventListener('visibilitychange',visible);flushListeners.add(flush);
   return()=>{stopped=true;clearTimeout(timer);clearTimeout(retryTimer);clearTimeout(catchupTimer);flushListeners.delete(flush);document.removeEventListener('visibilitychange',visible);supabase.removeChannel(channel);};
