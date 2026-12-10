@@ -1,12 +1,6 @@
-
-
-
-
-
-
-
 // Tankpos cargo reads: no full history downloads at startup.
 import {useCallback,useEffect,useRef,useState,useSyncExternalStore} from 'react';
+import {flushSync} from 'react-dom';
 import {supabase} from './supabaseclient';
 import {normaliseCargo as normaliseCargoBase} from './utils';
 import {getBrokerSession,liveCanApply} from './BrokerWorkspace';
@@ -103,6 +97,9 @@ export function useCargoPages({filter,advancedKey='',buildAdvancedIds,enabled,on
   const [state,setState]=useState(emptyResult);
   const buildRef=useRef(buildAdvancedIds);buildRef.current=buildAdvancedIds;
   const rowsRef=useRef(onRows);rowsRef.current=onRows;
+  // Invalidate a pending response immediately when the input changes, even
+  // before React runs the previous effect cleanup.
+  const latestRequest=useRef(null);latestRequest.current={key,target,change,enabled,retry};
   useEffect(()=>{
     if(!enabled)return;
     const prior=loaded.current,same=prior.key===key,valid=same&&prior.revision===change;
@@ -111,8 +108,9 @@ export function useCargoPages({filter,advancedKey='',buildAdvancedIds,enabled,on
     }
     const append=valid&&prior.offset>0;
     const controller=new AbortController();let active=true,timer;
-    const stillCurrent=()=>active&&!controller.signal.aborted&&getCargoRevision()===change;
-    setState({...((same)?prior:emptyResult()),key,busy:true,error:''});
+    const stillCurrent=()=>{const latest=latestRequest.current;return active&&!controller.signal.aborted&&getCargoRevision()===change&&latest.enabled&&latest.key===key&&latest.target===target&&latest.change===change&&latest.retry===retry;};
+    // Keep the last successful page visible until the new request finishes.
+    setState({...prior,requestKey:key,busy:true,error:''});
     async function run(){
       if(!stillCurrent())return;
       // Realtime/catch-up revalidation never interrupts an active cell editor.
@@ -138,15 +136,22 @@ export function useCargoPages({filter,advancedKey='',buildAdvancedIds,enabled,on
         }
         if(!stillCurrent())return;
         const next={key,revision:change,ids:[...new Set(ids)],candidateIds,total,offset,busy:false,error:''};
-        rowsRef.current?.(newRows,append);
-        loaded.current=next;setState(next);
-      }catch(error){if(stillCurrent())setState({...((same)?prior:emptyResult()),key,busy:false,error:error.message||String(error)});}
+        // The parent owns the editable records and this hook owns their ordered IDs.
+        // Commit both together: never paint new IDs against the previous rows
+        // (or previous IDs against a newly replaced parent dataset).
+        flushSync(()=>{
+          if(!stillCurrent())return;
+          rowsRef.current?.(newRows,append);
+          loaded.current=next;setState(next);
+        });
+      }catch(error){if(stillCurrent())setState({...prior,requestKey:key,busy:false,error:error.message||String(error)});}
     }
     timer=setTimeout(run,same&&!valid?350:0);
     return()=>{active=false;clearTimeout(timer);controller.abort();};
   },[key,target,change,enabled,retry]);
-  const current=state.key===key?state:{...emptyResult(),busy:!!enabled};
-  const loadMore=()=>{if(!current.busy&&current.offset<current.total)setRequest({key,pages:Math.ceil(target/CARGO_PAGE_SIZE)+1});};
+  // A changed query must not clear the displayed IDs/count during render.
+  const current=state.requestKey===key||(!state.requestKey&&state.key===key)?state:{...state,busy:!!enabled,error:''};
+  const loadMore=()=>{if(current.key===key&&!current.busy&&!current.error&&current.offset<current.total)setRequest({key,pages:Math.ceil(target/CARGO_PAGE_SIZE)+1});};
   const retryLoad=()=>setRetry(v=>v+1);
   async function exportMatching(){
     if(advancedKey){
@@ -209,7 +214,3 @@ export function useCargoHistorySnapshot(){
   },[]);
   return {...state,load};
 }
-
-
-
-0
