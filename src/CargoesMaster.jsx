@@ -6,7 +6,8 @@ function brokerMatchesSearch(row,terms){
  return terms.every(term=>values.some(value=>value.includes(term)));
 }
 import {formatCargoFreight as fmtFreight,normalizeCargoEntry} from "./cargoNormalization";
-import React,{useEffect,useMemo,useRef,useState,useDeferredValue,Suspense} from "react";
+import React,{useEffect,useMemo,useRef,useState,Suspense} from "react";
+import {makeCargoFilter,useCargoPages,useCargoRevision,fetchCargoFacets,fetchCargoByIds} from "./cargoQueries";
 import { createPortal } from "react-dom";
 import { C } from "./constants";
 import { toTCase,normaliseQty,fmtDateShort } from "./utils";
@@ -350,7 +351,7 @@ function InlineCargoAddRow({shown,onSave,onClose}){
   </tr>;
 }
 
-export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTotal=0,onUpdateC,onAddCargoes,onAddC,onDelC,onAddVessels,onCargoSearch}){
+export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTotal=0,onCargoRows,onCargoTotal,onUpdateC,onAddCargoes,onAddC,onDelC,onAddVessels,onCargoSearch}){
  const cargoes=useMemo(()=>rawCargoes.map(row=>normalizeCargoEntry(row)),[rawCargoes]);
  const [copyFeedback,setCopyFeedback]=useState("");
  const copiedTimer=useRef(null);
@@ -381,15 +382,15 @@ export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTo
  const [extraTags,setExtraTags]=useState([]);
  const activeTags=tag?[tag,...extraTags]:extraTags;
  const chooseTag=(value,ctrl)=>{if(ctrl){const next=new Set(activeTags);next.has(value)?next.delete(value):next.add(value);const a=[...next];setTag(a[0]||"");setExtraTags(a.slice(1));}else{setTag(tag===value&&extraTags.length===0?"":value);setExtraTags([]);}};
- const deferredSearch=useDeferredValue(search);
- const searchTerms=useMemo(()=>brokerSearchTerms(deferredSearch),[deferredSearch]);
+ const [debouncedSearch,setDebouncedSearch]=useState(search);
+ useEffect(()=>{const timer=setTimeout(()=>setDebouncedSearch(search),300);return()=>clearTimeout(timer);},[search]);
+ const searchWaiting=search!==debouncedSearch;
+ const searchTerms=useMemo(()=>brokerSearchTerms(debouncedSearch),[debouncedSearch]);
  const clearFilters=()=>{setSearch("");setStatus("ALL");setTime("");setGrade("");setTag("");setExtraTags([]);setEx("");setToR("");setContributorFilter("");setLaycanStart("");setLaycanEnd("");setDuplicateOnly(false);setFreightPositiveOnly(false);};
   const [visualTab,setVisualTab]=useState("rates");
  // Intermediate is a segment in the same cargoes master table.
  const addInter=async c=>onAddC({...c,market_segment:"INTERMEDIATE"});
  const parseInter=async rows=>onAddCargoes(rows.map(r=>({...r,market_segment:"INTERMEDIATE"})));
- const [page,setPage]=useState(1);
- const PAGE_SIZE=200;
  useEffect(()=>{
    let active=true;
    supabase.from("dashboard").select("key,value").in("key",["cargo-copy-list-template","cargo-copy-text-template"]).then(({data,error})=>{
@@ -457,7 +458,7 @@ export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTo
    setSavedViews(next);personalCacheSet(viewKey,JSON.stringify(next));setSelectedView("");
  };
  const brokerCargoDefaults=useRef({...{"search": "", "time": "", "grade": "", "tag": "", "ex": "", "toR": "", "laycanStart": "", "laycanEnd": "", "contributorFilter": "", "selectedView": "", "status": "ALL", "sort": "added", "dir": -1, "freightPositiveOnly": false, "duplicateOnly": false, "duplicateMode": "potential", "section": "inter", "extraTags": [], "visualTab": "rates", "savedViews": [], "panelWidths": [25, 40, 35], "hideIntermediate": false},visibleBySection:{all:[...defaults],inter:[...defaults]}});
- useWorkspacePreferences("cargoes",{search,status,time,grade,tag,ex,toR,sort,dir,freightPositiveOnly,duplicateOnly,duplicateMode,laycanStart,laycanEnd,contributorFilter,extraTags,savedViews,selectedView,panelWidths,hideIntermediate,visibleBySection:{all:[...visibleBySection.all],inter:[...visibleBySection.inter]}},p=>{
+ const preferencesReady=useWorkspacePreferences("cargoes",{search,status,time,grade,tag,ex,toR,sort,dir,freightPositiveOnly,duplicateOnly,duplicateMode,laycanStart,laycanEnd,contributorFilter,extraTags,savedViews,selectedView,panelWidths,hideIntermediate,visibleBySection:{all:[...visibleBySection.all],inter:[...visibleBySection.inter]}},p=>{
   setSearch(p.search);
   setStatus(p.status);
   setTime(p.time);
@@ -497,95 +498,125 @@ export default function QuotesFixtures({vessels=[],cargoes:rawCargoes=[],cargoTo
     if(error){setAuditError(true);return;}
     auditLoaded.current.add(id);setAuditRows(p=>({...p,[id]:data||[]}));
   }
-  const updateWithAudit=async(id,field,value)=>{
-    const before=cargoes.find(c=>String(c.id)===String(id));
+  const updateWithAudit=async(id,field,value,sourceRow=null)=>{
+    const before=cargoes.find(c=>String(c.id)===String(id))||sourceRow;
     if(!before||String(before[field]??"")===String(value??""))return;
     if(["entered_by","added","id"].includes(field))return false;
     const session=getBrokerSession();
     const editor=cargoAuditEditor(session);
     if(!session?.token||!editor){window.alert("Please log in again before editing cargoes.");return false;}
-    const result=await onUpdateC(id,field,value);if(result===false||result?.error)return false;
+    const result=await onUpdateC(id,field,value,before);if(result===false||result?.error)return false;
     const {error}=await supabase.from("cargoes_audit").insert({cargo_id:String(id),editor,field,old_value:String(before[field]??""),new_value:String(value??"")});
     if(error){console.error("Cargo audit save failed",error);setAuditError(true)}
     else{auditLoaded.current.delete(id);setAuditRows(p=>({...p,[id]:[{editor,field,old_value:String(before[field]??""),new_value:String(value??""),changed_at:new Date().toISOString()},...(p[id]||[])].slice(0,12)}));}
     return result;
   };
- const {week,monthly}=useMonthly(cargoes);
-  const [allMonthly,setAllMonthly]=useState(null);
-  useEffect(()=>{
-    let active=true;
-    supabase.rpc("cargoes_monthly_counts").then(({data,error})=>{
-      if(error){console.warn("Monthly counts unavailable",error);return;}
-      if(!active)return;
-      const m=new Map((data||[]).map(r=>[`${r.year}-${Number(r.month)-1}`,Number(r.count)]));
-      setAllMonthly(Array.from({length:(new Date().getFullYear()-2018+1)*12},(_,i)=>({year:2018+Math.floor(i/12),month:i%12,count:m.get(`${2018+Math.floor(i/12)}-${i%12}`)||0})).filter(b=>b.year<new Date().getFullYear()||b.month<=new Date().getMonth()));
-    });
-    return ()=>{active=false};
-  },[cargoTotal]);
- const groups=useMemo(()=>{try{return JSON.parse(localStorage.getItem("signal_cargo_filter_groups")||"[]")}catch{return[]}},[cargoes.length]),grades=groups.filter(g=>(g.category||"grade")==="grade"),tags=[...new Set(cargoes.map(c=>c.tag).filter(Boolean))].sort();
- // Capture sort values for this sort selection so an edit cannot move a row.
- // A deliberate column sort starts a fresh snapshot; new rows get their own values.
- const sortSnapshot=useRef({key:null,rows:new Map()});
- const stableSortRows=useMemo(()=>{
-   const key=JSON.stringify([sort,dir]);
-   if(sortSnapshot.current.key!==key)sortSnapshot.current={key,rows:new Map()};
-   const rows=sortSnapshot.current.rows;
-   for(const c of cargoes)if(!rows.has(String(c.id)))rows.set(String(c.id),{...c});
-   return rows;
- },[cargoes,sort,dir]);
- const filteredBase=useMemo(()=>{let a=cargoes.filter(c=>{if(section==="inter"&&c.market_segment!=="INTERMEDIATE")return false;if(section==="all"&&hideIntermediate&&String(c.market_segment||"").trim().toUpperCase()==="INTERMEDIATE")return false;if(contributorFilter&&editorInitials(c.entered_by)!==contributorFilter)return false;if(freightPositiveOnly&&cargoFreightAmount(c.freight)===null)return false;if(ex&&c.ex_region!==ex)return false;if(toR&&c.to_region!==toR)return false;if(status!=="ALL"&&c.status!==status)return false;if(activeTags.length&&!activeTags.some(t=>String(c.tag||"").split(/[,;|]/).map(s=>s.trim()).includes(t)))return false;if(laycanStart||laycanEnd){
-  // The two small inputs define a strict range in the current calendar month.
-  // Both laycan endpoints must be within it (inclusive).
-  const now=new Date();
-  const year=now.getFullYear(),month=now.getMonth();
-  const firstDay=laycanStart?Number(laycanStart):1;
-  const lastDay=laycanEnd?Number(laycanEnd):new Date(year,month+1,0).getDate();
-  if(firstDay>lastDay)return false;
-  const periodStart=new Date(year,month,firstDay);
-  const periodEnd=new Date(year,month,lastDay);
-  if(periodStart.getMonth()!==month||periodEnd.getMonth()!==month)return false;
-  const laycanFrom=cargoLaycanDate(c.from,periodStart);
-  const laycanTo=cargoLaycanDate(c.to,laycanFrom||periodEnd);
-  if(!laycanFrom||!laycanTo)return false;
-  if(laycanFrom<periodStart||laycanTo>periodEnd||laycanTo<laycanFrom)return false;
-}if(time){const d=new Date(c.added||c.updated||0),now=new Date(),[tw0,tw1]=weekBounds(0),[lw0,lw1]=weekBounds(-1);tw1.setHours(23,59,59,999);lw1.setHours(23,59,59,999);if(time==="tw"&&!(d>=tw0&&d<=tw1))return false;if(time==="lw"&&!(d>=lw0&&d<=lw1))return false;if(time==="ytd"&&d<new Date(now.getFullYear(),0,1))return false;}if(grade&&!String(c.cargo||"").toLowerCase().includes(grade.toLowerCase()))return false;if(!brokerMatchesSearch(c,searchTerms))return false;return true});const f=sort==="updated"?"added":sort;return [...a].sort((currentX,currentY)=>{const x=stableSortRows.get(String(currentX.id))||currentX,y=stableSortRows.get(String(currentY.id))||currentY;let A=x[f]||"",B=y[f]||"";if(f==="added"||f==="updated"){A=new Date(A||0).getTime();B=new Date(B||0).getTime()}if(f==="freight"){
-  const amountA=cargoFreightAmount(x.freight),amountB=cargoFreightAmount(y.freight);
-  if(amountA===null&&amountB!==null)return 1;
-  if(amountB===null&&amountA!==null)return -1;
-  if(amountA!==null&&amountB!==null&&amountA!==amountB)return (amountA-amountB)*dir;
-}const primary=f==="freight"?0:(A<B?-1:A>B?1:0)*dir;if(primary)return primary;
-// Stable tie-breakers: editing Intel/regions/etc must never change row position.
-const xa=new Date(x.added||0).getTime()||0,ya=new Date(y.added||0).getTime()||0;if(xa!==ya)return ya-xa;
-return String(x.id||"").localeCompare(String(y.id||""));})},[cargoes,section,hideIntermediate,deferredSearch,status,time,tag,extraTags,grade,ex,toR,contributorFilter,laycanStart,laycanEnd,sort,dir,freightPositiveOnly,stableSortRows]);
- // Duplicate matching runs only against the cargoes currently passing every active filter.
- // A duplicate pair must have at least two entries within this filtered set.
- const duplicateGroups=useMemo(()=>duplicateOnly?duplicateCargoGroups(filteredBase,duplicateMode):[],[filteredBase,duplicateMode,duplicateOnly]);
- const duplicateIds=useMemo(()=>new Set(duplicateGroups.flat().map(c=>c.id)),[duplicateGroups]);
- const filtered=useMemo(()=>duplicateOnly?filteredBase.filter(c=>duplicateIds.has(c.id)):filteredBase,[filteredBase,duplicateOnly,duplicateIds]);
- useEffect(()=>{setPage(1);},[section,hideIntermediate,duplicateOnly,duplicateMode,search,status,time,tag,extraTags,grade,ex,toR,contributorFilter,laycanStart,laycanEnd,sort,dir,freightPositiveOnly]);
- const pageRows=useMemo(()=>filtered.slice(0,page*PAGE_SIZE),[filtered,page]);
+ // Global metadata is independent of the paginated table. In particular,
+ // the contributor/tag filters must never disappear just because a page is small.
+ const cargoRevision=useCargoRevision();
+ const [facets,setFacets]=useState({total:null,tags:[],initials:[]});
+ const [facetError,setFacetError]=useState("");
+ const [facetRetry,setFacetRetry]=useState(0);
+ const [knownNames,setKnownNames]=useState([]);
+ const knownNamesLoaded=useRef(false);
+ useEffect(()=>{
+   if(!preferencesReady)return;
+   const controller=new AbortController();let active=true;
+   const timer=setTimeout(async()=>{
+     try{
+       const data=await fetchCargoFacets(!knownNamesLoaded.current,controller.signal);
+       if(!active)return;
+       setFacets({total:data.total,tags:data.tags||[],initials:data.initials||[]});
+       if(Array.isArray(data.vessels)){setKnownNames(data.vessels);knownNamesLoaded.current=true;}
+       setFacetError("");onCargoTotal?.(data.total);
+     }catch(e){if(active&&!controller.signal.aborted)setFacetError(e.message||String(e));}
+   },knownNamesLoaded.current?450:0);
+   return()=>{active=false;clearTimeout(timer);controller.abort();};
+ },[preferencesReady,cargoRevision,facetRetry,onCargoTotal]);
+ // ParsePanel uses this lightweight historic vessel-name list for recognition.
+ const parserCargoes=useMemo(()=>[...cargoes,...knownNames.map(vessel=>({vessel}))],[cargoes,knownNames]);
+ const [allMonthly,setAllMonthly]=useState(null);
+ const [monthlyError,setMonthlyError]=useState("");
+ const [monthlyRetry,setMonthlyRetry]=useState(0);
+ useEffect(()=>{
+   if(!preferencesReady||visualTab!=="chart")return;
+   let active=true;const controller=new AbortController();
+   let query=supabase.rpc("cargoes_monthly_counts");
+   if(typeof query.abortSignal==="function")query=query.abortSignal(controller.signal);
+   query.then(({data,error})=>{
+     if(!active)return;
+     if(error){setMonthlyError(error.message||"Monthly counts unavailable");return;}
+     const m=new Map((data||[]).map(r=>[`${r.year}-${Number(r.month)-1}`,Number(r.count)]));
+     const now=new Date();
+     setAllMonthly(Array.from({length:(now.getFullYear()-2018+1)*12},(_,i)=>({year:2018+Math.floor(i/12),month:i%12,count:m.get(`${2018+Math.floor(i/12)}-${i%12}`)||0})).filter(b=>b.year<now.getFullYear()||b.month<=now.getMonth()));
+     setMonthlyError("");
+   }).catch(e=>{if(active)setMonthlyError(e.message||String(e));});
+   return()=>{active=false;controller.abort();};
+ },[preferencesReady,visualTab,cargoTotal,monthlyRetry]);
+ const groups=useMemo(()=>{try{return JSON.parse(localStorage.getItem("signal_cargo_filter_groups")||"[]")}catch{return[]}},[cargoes.length]);
+ const grades=groups.filter(g=>(g.category||"grade")==="grade");
+ const tags=[...new Set([...facets.tags,...activeTags])].filter(Boolean).sort();
+ const initials=[...new Set([...facets.initials,contributorFilter])].filter(Boolean).sort();
+ const queryFilter=makeCargoFilter({section,hideIntermediate,terms:searchTerms,status,time,grade,tags:activeTags,ex,toR,contributor:contributorFilter,laycanStart,laycanEnd,sort,dir});
+ const advancedKey=(duplicateOnly||freightPositiveOnly||sort==="freight")?JSON.stringify([duplicateOnly,duplicateMode,freightPositiveOnly,sort,dir]):"";
+ // Preserve the existing duplicate and numeric-freight semantics using a
+ // compact candidate list only in these explicit advanced modes. Full cargo
+ // details still load 200 at a time, in the chosen order.
+ function buildAdvancedIds(raw){
+   let rows=raw.map(row=>normalizeCargoEntry(row));
+   if(freightPositiveOnly)rows=rows.filter(c=>cargoFreightAmount(c.freight)!==null);
+   if(duplicateOnly){const ids=new Set(duplicateCargoGroups(rows,duplicateMode).flat().map(c=>String(c.id)));rows=rows.filter(c=>ids.has(String(c.id)));}
+   if(sort==="freight")rows.sort((a,b)=>{
+     const x=cargoFreightAmount(a.freight),y=cargoFreightAmount(b.freight);
+     if(x===null&&y!==null)return 1;if(y===null&&x!==null)return -1;
+     if(x!==null&&y!==null&&x!==y)return (x-y)*dir;
+     const ad=new Date(a.added||0).getTime()||0,bd=new Date(b.added||0).getTime()||0;
+     return bd-ad||String(a.id).localeCompare(String(b.id));
+   });
+   return rows.map(c=>String(c.id));
+ }
+ const result=useCargoPages({filter:queryFilter,advancedKey,buildAdvancedIds,enabled:preferencesReady&&!searchWaiting,onRows:onCargoRows});
+ const pageRows=useMemo(()=>{const rows=new Map(cargoes.map(c=>[String(c.id),c]));return result.ids.map(id=>rows.get(id)).filter(Boolean);},[cargoes,result.ids]);
+ const duplicateIds=useMemo(()=>new Set(duplicateOnly?(result.candidateIds||[]):[]),[duplicateOnly,result.candidateIds]);
+ const [actionBusy,setActionBusy]=useState(false),[actionError,setActionError]=useState("");
+ const actionLock=useRef(false);
+ async function cargoAction(fn){
+   if(actionLock.current)return;
+   actionLock.current=true;setActionBusy(true);setActionError("");
+   try{return await fn();}catch(e){console.error("Cargo action failed",e);setActionError(e.message||String(e));}
+   finally{actionLock.current=false;setActionBusy(false);}
+ }
+ async function withSelected(fn){return cargoAction(async()=>{
+   const rows=(await fetchCargoByIds([...selected])).map(row=>normalizeCargoEntry(row));
+   if(rows.length!==selected.size){setSelected(new Set(rows.map(r=>r.id)));throw new Error("Some selected cargoes are no longer available. Selection updated; please retry.");}
+   return fn(rows);
+ });}
+ const exportDisabled=actionBusy||searchWaiting||result.busy||Boolean(result.error)||!preferencesReady;
  const allCols=[["status","Status",3.5],["ex_region","Ex Region",5.5],["to_region","To Region",5.5],["p_and_c","P&C",3],["intelligence","Intel",4],["vessel","Vessel",7],["charterer","Charterer",6.5],["qty","Qty",4],["cargo","Cargo",6],["load","Load",8],["disch","Disch",7.5],["from","From",4.5],["to","To",4.5],["freight","Freight",7],["comment","Comment",9],["tag","Tag",5],["source","Source",5],["updated","Updated",6.5]];
  const shown=allCols.filter(([k])=>visible.has(k));
  // Normalize visible widths so hiding columns never lets the trailing delete column expand.
  const shownWidthTotal=shown.reduce((sum,[, ,width])=>sum+width,0)||1;
  const sortForExport=rows=>[...rows].sort((a,b)=>String(a.charterer||"").localeCompare(String(b.charterer||""),undefined,{sensitivity:"base",numeric:true}));
  const copyFields=["vessel","charterer","qty","cargo","load","disch","from","to","freight","comment"];
- async function copyCargoRows(rows,csv=false){
-   rows=sortForExport(rows);
-   const escapeCsv=v=>'"'+String(v??"").replace(/"/g,'""')+'"';
-   const text=csv?[copyFields.join(","),...rows.map(r=>copyFields.map(k=>escapeCsv(r[k])).join(","))].join("\n")
-     :rows.map(r=>formatCargoList(r,readCargoExportFormat())).join("\n");
-   try{await navigator.clipboard.writeText(text);markCopied(csv?"csv":"all");}catch(e){window.prompt("Copy cargoes",text)}
+ async function copyCargoRows(csv=false){
+   if(exportDisabled)return;
+   return cargoAction(async()=>{
+     const rows=sortForExport((await result.exportMatching()).map(row=>normalizeCargoEntry(row)));
+     const escapeCsv=v=>'"'+String(v??"").replace(/"/g,'""')+'"';
+     const text=csv?[copyFields.join(","),...rows.map(r=>copyFields.map(k=>escapeCsv(r[k])).join(","))].join("\n")
+       :rows.map(r=>formatCargoList(r,readCargoExportFormat())).join("\n");
+     try{await navigator.clipboard.writeText(text);markCopied(csv?"csv":"all");}catch(e){window.prompt("Copy cargoes",text)}
+   });
  }
-
  async function copyCargoEmail(){
-   const rows=sortForExport(cargoes.filter(c=>selected.has(c.id)));
-   if(!rows.length)return;
-   const {html,text}=cargoEmailTable(rows);
-   try{
-     await navigator.clipboard.write([new ClipboardItem({"text/html":new Blob([html],{type:"text/html"}),"text/plain":new Blob([text],{type:"text/plain"})})]);
-     markCopied("email");
-   }catch(e){window.prompt("Formatted clipboard unavailable. Copy cargoes as plain text:",text);}
+   return withSelected(async selectedRows=>{
+     const rows=sortForExport(selectedRows);if(!rows.length)return;
+     const {html,text}=cargoEmailTable(rows);
+     try{
+       await navigator.clipboard.write([new ClipboardItem({"text/html":new Blob([html],{type:"text/html"}),"text/plain":new Blob([text],{type:"text/plain"})})]);
+       markCopied("email");
+     }catch(e){window.prompt("Formatted clipboard unavailable. Copy cargoes as plain text:",text);}
+   });
  }
 
  return <div data-broker-scope="cargoes" style={{display:"flex",flexDirection:"column",gap:8}}>
@@ -663,7 +694,7 @@ return String(x.id||"").localeCompare(String(y.id||""));})},[cargoes,section,hid
        </div>
      </div>
 <div className="qf-top" style={{"--cargo-panel-cols":panelWidths.map(x=>`minmax(0,${x}fr)`).join(" "),display:"flex",gap:10,height:215,minHeight:0,overflow:"hidden",position:"relative"}}>
-   <details className="qf-mobile-fold qf-parse-fold" open={typeof window!=="undefined"&&window.innerWidth>700}><summary>Paste / Parse</summary><div className="qf-parse" style={{flex:"0 0 25%",minWidth:0,height:"100%",display:"flex",flexDirection:"column",gap:4,overflow:"hidden"}}><div className="qf-parse-tags" style={{position:"absolute",top:5,right:7,zIndex:5,display:"flex",justifyContent:"flex-end",padding:0}}><div style={{position:"relative",minWidth:120}}><button type="button" aria-label="Tag parsed cargoes" aria-expanded={parseTagOpen} onClick={e=>{const rect=e.currentTarget.getBoundingClientRect();setParseTagPosition({top:rect.bottom+2,left:Math.max(8,Math.min(rect.right-160,window.innerWidth-168))});setParseTagOpen(v=>!v)}} style={{...btn(Boolean(parseTag)),width:"100%",height:24,background:C.bg3,color:parseTag?"#d9ecff":"#9fc3f5",textAlign:"left"}}>{parseTag||"Tag on parse"} <span style={{float:"right"}}>▾</span></button>{parseTagOpen&&createPortal(<><div onClick={()=>setParseTagOpen(false)} style={{position:"fixed",inset:0,zIndex:19980}}/><div style={{position:"fixed",top:parseTagPosition.top,left:parseTagPosition.left,width:160,maxHeight:"min(420px, calc(100vh - 65px))",overflowY:"auto",zIndex:19981,background:"#071223",border:"1px solid #315782",borderRadius:4,boxShadow:"0 10px 25px #0009"}}>{["",...tagList()].map(t=><button key={t} type="button" onClick={()=>{setParseTag(t);setParseTagOpen(false)}} style={{display:"block",width:"100%",padding:"7px 9px",background:parseTag===t?"#16365b":"#071223",border:0,textAlign:"left",color:"#9fc3f5",fontSize:11,fontWeight:700,cursor:"pointer"}}>{t||"Tag on parse"}</button>)}</div></>,document.body)}</div></div><div style={{flex:1,minHeight:0,display:"flex",flexDirection:"column",overflow:"hidden",height:"100%"}}><Suspense fallback={null}><ParsePanel vessels={vessels} cargoes={cargoes} onAddVessels={onAddVessels} onAddCargoes={async p=>{const r=await (section==="inter"?parseInter:onAddCargoes)(p.map(c=>({...c,tag:parseTag||c.tag||""})));setParseTag("");return r}} lockedMode="cargo" vesselDB={{}}/></Suspense></div></div></details>
+   <details className="qf-mobile-fold qf-parse-fold" open={typeof window!=="undefined"&&window.innerWidth>700}><summary>Paste / Parse</summary><div className="qf-parse" style={{flex:"0 0 25%",minWidth:0,height:"100%",display:"flex",flexDirection:"column",gap:4,overflow:"hidden"}}><div className="qf-parse-tags" style={{position:"absolute",top:5,right:7,zIndex:5,display:"flex",justifyContent:"flex-end",padding:0}}><div style={{position:"relative",minWidth:120}}><button type="button" aria-label="Tag parsed cargoes" aria-expanded={parseTagOpen} onClick={e=>{const rect=e.currentTarget.getBoundingClientRect();setParseTagPosition({top:rect.bottom+2,left:Math.max(8,Math.min(rect.right-160,window.innerWidth-168))});setParseTagOpen(v=>!v)}} style={{...btn(Boolean(parseTag)),width:"100%",height:24,background:C.bg3,color:parseTag?"#d9ecff":"#9fc3f5",textAlign:"left"}}>{parseTag||"Tag on parse"} <span style={{float:"right"}}>▾</span></button>{parseTagOpen&&createPortal(<><div onClick={()=>setParseTagOpen(false)} style={{position:"fixed",inset:0,zIndex:19980}}/><div style={{position:"fixed",top:parseTagPosition.top,left:parseTagPosition.left,width:160,maxHeight:"min(420px, calc(100vh - 65px))",overflowY:"auto",zIndex:19981,background:"#071223",border:"1px solid #315782",borderRadius:4,boxShadow:"0 10px 25px #0009"}}>{["",...tagList()].map(t=><button key={t} type="button" onClick={()=>{setParseTag(t);setParseTagOpen(false)}} style={{display:"block",width:"100%",padding:"7px 9px",background:parseTag===t?"#16365b":"#071223",border:0,textAlign:"left",color:"#9fc3f5",fontSize:11,fontWeight:700,cursor:"pointer"}}>{t||"Tag on parse"}</button>)}</div></>,document.body)}</div></div><div style={{flex:1,minHeight:0,display:"flex",flexDirection:"column",overflow:"hidden",height:"100%"}}><Suspense fallback={null}><ParsePanel vessels={vessels} cargoes={parserCargoes} onAddVessels={onAddVessels} onAddCargoes={async p=>{const r=await (section==="inter"?parseInter:onAddCargoes)(p.map(c=>({...c,tag:parseTag||c.tag||""})));setParseTag("");return r}} lockedMode="cargo" vesselDB={{}}/></Suspense></div></div></details>
    <div className="cargo-panel-handle" title="Drag to resize Parse and Filters" onPointerDown={e=>beginPanelResize(0,e)} style={{left:`calc(${panelWidths[0]}% - 5px)`}}/>
    <details className="qf-mobile-fold qf-filter-fold" open={typeof window!=="undefined"&&window.innerWidth>700}><summary>Filters</summary><div className="qf-filters" style={{flex:"0 0 40%",minWidth:0,...card,padding:"8px 8px 8px",display:"flex",flexWrap:"nowrap",gap:12,overflowY:"auto",overflowX:"auto",position:"relative",zIndex:20,alignContent:"start"}}>{activeTags.length>0&&<button onClick={clearFilters} title="Reset all cargo filters and tags" style={{...btn(),position:"sticky",top:0,marginLeft:"auto",alignSelf:"flex-start",flexShrink:0,order:99,color:"#fff",borderColor:"#f05a68",background:"#a82636",fontWeight:800,zIndex:5}}>× Clear</button>}
          <div className="qf-views" style={{minWidth:0,display:"flex",flexDirection:"column",gap:5}}><b style={{fontSize:11,color:C.blue}}>VIEW</b><select aria-label="Saved view" value={selectedView} onChange={e=>applyView(e.target.value)} style={{...input,width:"100%",minWidth:0}}><option value="">Current filters</option>{savedViews.map(v=><option key={v.name} value={v.name}>{v.name}</option>)}</select>{section==="all"&&<button onClick={()=>setHideIntermediate(v=>!v)} style={{...btn(hideIntermediate),textAlign:"left",whiteSpace:"normal",color:hideIntermediate?"#6ee7b7":C.dim}}>{hideIntermediate?"✓ Hide Intermediate":"Hide Intermediate"}</button>}<div style={{display:"flex",flexWrap:"wrap",gap:4}}><button onClick={saveView} style={btn()}>+ Save view</button>{selectedView&&<><button onClick={resetView} style={btn()}>Reset view</button><button onClick={deleteView} style={btn()}>Delete</button></>}</div></div>
@@ -685,14 +716,18 @@ return String(x.id||"").localeCompare(String(y.id||""));})},[cargoes,section,hid
     
    </div></details>
    <div className="cargo-panel-handle" title="Drag to resize Filters and Rate Matrix" onPointerDown={e=>beginPanelResize(1,e)} style={{left:`calc(${panelWidths[0]+panelWidths[1]}% - 1px)`}}/>
-   <details className="qf-mobile-fold qf-chart-fold" open={typeof window!=="undefined"&&window.innerWidth>700}><summary>Rates / Cargo Graph</summary><div className="qf-chart" style={{flex:"1 1 35%",minWidth:0,height:"100%",display:"flex",...card,padding:"6px",boxSizing:"border-box",overflow:"hidden",background:C.bg2}}><div style={{display:"flex",flexDirection:"column",width:"100%",minHeight:0}}><div style={{flex:1,minHeight:0,overflowY:"auto",overflowX:"hidden"}}>{visualTab==="rates"?<Suspense fallback={null}><RateMatrixCard/></Suspense>:<CargoMonthChart data={allMonthly||monthly} total={allMonthly?cargoTotal||cargoes.length:cargoes.length}/>}</div></div></div></details>
+   <details className="qf-mobile-fold qf-chart-fold" open={typeof window!=="undefined"&&window.innerWidth>700}><summary>Rates / Cargo Graph</summary><div className="qf-chart" style={{flex:"1 1 35%",minWidth:0,height:"100%",display:"flex",...card,padding:"6px",boxSizing:"border-box",overflow:"hidden",background:C.bg2}}><div style={{display:"flex",flexDirection:"column",width:"100%",minHeight:0}}><div style={{flex:1,minHeight:0,overflowY:"auto",overflowX:"hidden"}}>{visualTab==="rates"?<Suspense fallback={null}><RateMatrixCard/></Suspense>:monthlyError?<div style={{padding:10,color:C.red,fontSize:11}}>Cargo counts unavailable: {monthlyError} <button style={btn()} onClick={()=>setMonthlyRetry(x=>x+1)}>Retry</button></div>:allMonthly?<CargoMonthChart data={allMonthly} total={facets.total??allMonthly.reduce((n,r)=>n+r.count,0)}/>:<div style={{padding:10,color:C.faint,fontSize:11}}>Loading historical cargo counts…</div>}</div></div></div></details>
   </div>
   <div className="qf-actions" style={{...card,padding:"5px 8px",display:"flex",gap:6,alignItems:"center",position:"sticky",top:0,zIndex:500,background:C.bg2}}>
 <div className="qf-actions-main" style={{display:"flex",alignItems:"center",gap:5,flexWrap:"nowrap",minWidth:0}}>
-<button data-pressed={pressedAction==="add"} onClick={()=>{pressAction("add");setShowAdd(true)}} style={{...btn(),color:C.amber}}>+ Add cargo</button><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><button onClick={()=>copyCargoRows(filtered)} style={copyButtonStyle("all")}>{copyFeedback==="all"?"✓ Copied!":"Copy all"}</button><button onClick={()=>copyCargoRows(filtered,true)} style={copyButtonStyle("csv")}>{copyFeedback==="csv"?"✓ Copied!":"Copy CSV"}</button><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/>{selected.size>0&&<><button onClick={async()=>{const txt=formatCargoWhatsAppTable(sortForExport(cargoes.filter(c=>selected.has(c.id))));try{await navigator.clipboard.writeText(txt);markCopied("wa")}catch(e){window.prompt("Copy WhatsApp cargoes:",txt)}}} style={copyFeedback==="wa"?copyButtonStyle("wa"):{...btn(),color:"#43e97b"}}>{copyFeedback==="wa"?"✓ Copied!":`Copy to WA (${selected.size})`}</button><button style={copyButtonStyle("selected")} onClick={async()=>{const txt=sortForExport(cargoes.filter(c=>selected.has(c.id))).map(r=>formatCargoList(r,readCargoExportFormat())).join("\n");try{await navigator.clipboard.writeText(txt);markCopied("selected")}catch(e){window.prompt("Copy selected cargoes:",txt)}}}>{copyFeedback==="selected"?"✓ Copied!":`Copy List (${selected.size})`}</button><button style={copyButtonStyle("selected2")} onClick={async()=>{const txt=sortForExport(cargoes.filter(c=>selected.has(c.id))).map(r=>formatCargoText(r,readCargoExportSecondFormat())).join("\n");try{await navigator.clipboard.writeText(txt);markCopied("selected2")}catch(e){window.prompt("Copy selected (format 2):",txt)}}}>{copyFeedback==="selected2"?"✓ Copied!":`Copy Text (${selected.size})`}</button><button onClick={copyCargoEmail} style={copyButtonStyle("email")}>{copyFeedback==="email"?"✓ Copied!":`Copy for Email (${selected.size})`}</button></>}{selected.size>0&&<button onClick={()=>window.dispatchEvent(new CustomEvent("steem:send-cargoes-to-report",{detail:{cargoes:cargoes.filter(c=>selected.has(c.id))}}))} style={{...btn(),color:"#a5b4fc",borderColor:"#6366f1"}}>↗ To Report ({selected.size})</button>}<span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><button onClick={()=>setFreightPositiveOnly(v=>!v)} title="Show only cargoes with a freight amount above zero" style={{...btn(freightPositiveOnly),color:freightPositiveOnly?"#6ee7b7":"#9fc3f5"}}>{freightPositiveOnly?"✓ Freight > 0":"Freight > 0"}</button><div style={{display:"flex",alignItems:"center",gap:4}}><button onClick={()=>setDuplicateOnly(v=>!v)} title="Show only potential duplicate cargoes; use the existing row × to delete individual entries" style={{...btn(duplicateOnly),borderColor:duplicateOnly?"#d6a24c":C.bd,color:duplicateOnly?"#ffd38a":"#9fc3f5"}}>{duplicateOnly?`Duplicates (${duplicateIds.size})`:"Duplicates"}</button>{duplicateOnly&&<select aria-label="Duplicate match type" value={duplicateMode} onChange={e=>setDuplicateMode(e.target.value)} style={{...btn(),color:"#ffd38a"}}><option value="potential">Potential</option><option value="exact">Exact</option></select>}</div>{selected.size>0&&<><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><div style={{position:"relative"}}><button onClick={()=>setBulkTagOpen(v=>!v)} style={{...btn(bulkTagOpen),color:C.blue}}>+ Add tag ({selected.size})</button>{bulkTagOpen&&<><div onClick={()=>setBulkTagOpen(false)} style={{position:"fixed",inset:0,zIndex:19990}}/><div style={{position:"absolute",left:0,top:"calc(100% + 4px)",zIndex:19999,width:180,maxHeight:300,overflowY:"auto",background:"#071223",border:"1px solid "+C.blue,borderRadius:6,padding:5,boxShadow:"0 12px 30px rgba(0,0,0,.7)"}}><button onClick={async()=>{await Promise.all([...selected].map(id=>Promise.resolve(updateWithAudit(id,"tag",""))));setBulkTagOpen(false)}} style={{display:"block",width:"100%",padding:"6px 7px",marginBottom:5,background:"rgba(255,255,255,.025)",border:"1px solid "+C.bd2,borderRadius:3,color:C.faint,fontSize:10,fontWeight:800,cursor:"pointer",textTransform:"uppercase",textAlign:"left"}}>× Clear tag(s)</button>{tagList().map(t=>{const tc=tagColor(t);return <button key={t} onClick={async()=>{await Promise.all([...selected].map(id=>Promise.resolve(updateWithAudit(id,"tag",t))));setBulkTagOpen(false)}} style={{display:"flex",alignItems:"center",gap:6,width:"100%",padding:"6px 7px",marginBottom:2,background:"transparent",border:"1px solid "+C.bd2,borderRadius:3,color:tc||"#9fc3f5",fontSize:11,fontWeight:800,cursor:"pointer",textTransform:"uppercase"}}>{tc&&<span style={{width:7,height:7,borderRadius:"50%",background:tc}}/>}{String(t).toUpperCase()}</button>})}</div></>}</div></>}</div><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><select aria-label="Filter by contributor initials" title="Filter by original contributor initials" value={contributorFilter} onChange={e=>setContributorFilter(e.target.value)} style={{...btn(),maxWidth:130}}><option value="">All initials</option>{[...new Set(cargoes.map(c=>editorInitials(c.entered_by)).filter(Boolean))].sort().map(i=><option key={i} value={i}>{i}</option>)}</select><span style={{fontSize:11,color:C.faint,whiteSpace:"nowrap"}}>Total <b style={{color:C.tx}}>{(cargoTotal||cargoes.length).toLocaleString("nb-NO")}</b> &nbsp; Showing <b style={{color:C.blue}}>{filtered.length.toLocaleString("nb-NO")}</b> &nbsp; Selected <b style={{color:C.blue}}>{selected.size}</b></span><div className="qf-actions-search" style={{position:"relative",width:230,flex:"0 0 230px",marginLeft:"auto"}}><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Phrase or nap+mong" title="Spaces match a phrase. Use + or comma to require all terms across grade, load, discharge and other fields." style={{...input,background:"#07111f",borderColor:"#243953",width:"100%",paddingRight:34}}/>{search.length>0&&<button type="button" aria-label="Clear search" title="Clear search" onClick={()=>setSearch("")} style={{position:"absolute",right:7,top:"50%",transform:"translateY(-50%)",width:15,height:15,padding:0,display:"flex",alignItems:"center",justifyContent:"center",border:"none",borderRadius:"50%",background:"#1b3968",color:"#8fb7ee",cursor:"pointer",fontSize:12,lineHeight:1,fontWeight:700,zIndex:2}}>×</button>}</div><div className="qf-column-control" style={{flexShrink:0}}>   <button onClick={e=>{const r=e.currentTarget.getBoundingClientRect(),z=parseFloat(getComputedStyle(document.body).zoom||"1")||1,w=205*z,h=Math.min(430,innerHeight/z-40)*z,m=12;let l=Math.max(m,Math.min(r.right-w,innerWidth-w-m)),t=r.bottom+5;if(t+h>innerHeight-m)t=Math.max(m,r.top-h-5);setColsPos({left:l/z,top:t/z});setColsOpen(v=>!v)}} style={{...btn(),position:"relative",height:27,width:105,padding:"3px 26px 3px 9px",textAlign:"left"}}>Columns<span style={{position:"absolute",right:9,top:"50%",transform:"translateY(-52%)",fontSize:11}}>▼</span></button></div>
+<button data-pressed={pressedAction==="add"} onClick={()=>{pressAction("add");setShowAdd(true)}} style={{...btn(),color:C.amber}}>+ Add cargo</button><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><button disabled={exportDisabled} title="Download all matching cargoes for this explicit export" onClick={()=>copyCargoRows(false)} style={copyButtonStyle("all")}>{copyFeedback==="all"?"✓ Copied!":"Copy all"}</button><button disabled={exportDisabled} title="Download all matching cargoes for this explicit export" onClick={()=>copyCargoRows(true)} style={copyButtonStyle("csv")}>{copyFeedback==="csv"?"✓ Copied!":"Copy CSV"}</button><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/>{selected.size>0&&<><button disabled={actionBusy} onClick={()=>withSelected(async rows=>{const txt=formatCargoWhatsAppTable(sortForExport(rows));try{await navigator.clipboard.writeText(txt);markCopied("wa")}catch(e){window.prompt("Copy WhatsApp cargoes:",txt)}})} style={copyFeedback==="wa"?copyButtonStyle("wa"):{...btn(),color:"#43e97b"}}>{copyFeedback==="wa"?"✓ Copied!":`Copy to WA (${selected.size})`}</button><button style={copyButtonStyle("selected")} disabled={actionBusy} onClick={()=>withSelected(async rows=>{const txt=sortForExport(rows).map(r=>formatCargoList(r,readCargoExportFormat())).join("\n");try{await navigator.clipboard.writeText(txt);markCopied("selected")}catch(e){window.prompt("Copy selected cargoes:",txt)}})}>{copyFeedback==="selected"?"✓ Copied!":`Copy List (${selected.size})`}</button><button style={copyButtonStyle("selected2")} disabled={actionBusy} onClick={()=>withSelected(async rows=>{const txt=sortForExport(rows).map(r=>formatCargoText(r,readCargoExportSecondFormat())).join("\n");try{await navigator.clipboard.writeText(txt);markCopied("selected2")}catch(e){window.prompt("Copy selected (format 2):",txt)}})}>{copyFeedback==="selected2"?"✓ Copied!":`Copy Text (${selected.size})`}</button><button disabled={actionBusy} onClick={copyCargoEmail} style={copyButtonStyle("email")}>{copyFeedback==="email"?"✓ Copied!":`Copy for Email (${selected.size})`}</button></>}{selected.size>0&&<button disabled={actionBusy} onClick={()=>withSelected(rows=>window.dispatchEvent(new CustomEvent("steem:send-cargoes-to-report",{detail:{cargoes:rows}})))} style={{...btn(),color:"#a5b4fc",borderColor:"#6366f1"}}>↗ To Report ({selected.size})</button>}<span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><button onClick={()=>setFreightPositiveOnly(v=>!v)} title="Show only cargoes with a freight amount above zero" style={{...btn(freightPositiveOnly),color:freightPositiveOnly?"#6ee7b7":"#9fc3f5"}}>{freightPositiveOnly?"✓ Freight > 0":"Freight > 0"}</button><div style={{display:"flex",alignItems:"center",gap:4}}><button onClick={()=>setDuplicateOnly(v=>!v)} title="Show only potential duplicate cargoes; use the existing row × to delete individual entries" style={{...btn(duplicateOnly),borderColor:duplicateOnly?"#d6a24c":C.bd,color:duplicateOnly?"#ffd38a":"#9fc3f5"}}>{duplicateOnly?`Duplicates (${duplicateIds.size})`:"Duplicates"}</button>{duplicateOnly&&<select aria-label="Duplicate match type" value={duplicateMode} onChange={e=>setDuplicateMode(e.target.value)} style={{...btn(),color:"#ffd38a"}}><option value="potential">Potential</option><option value="exact">Exact</option></select>}</div>{selected.size>0&&<><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><div style={{position:"relative"}}><button onClick={()=>setBulkTagOpen(v=>!v)} style={{...btn(bulkTagOpen),color:C.blue}}>+ Add tag ({selected.size})</button>{bulkTagOpen&&<><div onClick={()=>setBulkTagOpen(false)} style={{position:"fixed",inset:0,zIndex:19990}}/><div style={{position:"absolute",left:0,top:"calc(100% + 4px)",zIndex:19999,width:180,maxHeight:300,overflowY:"auto",background:"#071223",border:"1px solid "+C.blue,borderRadius:6,padding:5,boxShadow:"0 12px 30px rgba(0,0,0,.7)"}}><button disabled={actionBusy} onClick={()=>withSelected(async rows=>{await Promise.all(rows.map(c=>updateWithAudit(c.id,"tag","",c)));setBulkTagOpen(false)})} style={{display:"block",width:"100%",padding:"6px 7px",marginBottom:5,background:"rgba(255,255,255,.025)",border:"1px solid "+C.bd2,borderRadius:3,color:C.faint,fontSize:10,fontWeight:800,cursor:"pointer",textTransform:"uppercase",textAlign:"left"}}>× Clear tag(s)</button>{tagList().map(t=>{const tc=tagColor(t);return <button key={t} disabled={actionBusy} onClick={()=>withSelected(async rows=>{await Promise.all(rows.map(c=>updateWithAudit(c.id,"tag",t,c)));setBulkTagOpen(false)})} style={{display:"flex",alignItems:"center",gap:6,width:"100%",padding:"6px 7px",marginBottom:2,background:"transparent",border:"1px solid "+C.bd2,borderRadius:3,color:tc||"#9fc3f5",fontSize:11,fontWeight:800,cursor:"pointer",textTransform:"uppercase"}}>{tc&&<span style={{width:7,height:7,borderRadius:"50%",background:tc}}/>}{String(t).toUpperCase()}</button>})}</div></>}</div></>}</div><span aria-hidden="true" style={{display:"inline-block",width:1,height:19,background:"#34506e",opacity:.8,flexShrink:0,margin:"0 3px"}}/><select aria-label="Filter by contributor initials" title="Filter by original contributor initials" value={contributorFilter} onChange={e=>setContributorFilter(e.target.value)} style={{...btn(),maxWidth:130}}><option value="">All initials</option>{initials.map(i=><option key={i} value={i}>{i}</option>)}</select><span style={{fontSize:11,color:C.faint,whiteSpace:"nowrap"}}>Total <b style={{color:C.tx}}>{facets.total===null?"…":facets.total.toLocaleString("nb-NO")}</b> &nbsp; Showing <b style={{color:C.blue}}>{pageRows.length.toLocaleString("nb-NO")} / {result.total.toLocaleString("nb-NO")}</b> &nbsp; Selected <b style={{color:C.blue}}>{selected.size}</b></span><div className="qf-actions-search" style={{position:"relative",width:230,flex:"0 0 230px",marginLeft:"auto"}}><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Phrase or nap+mong" title="Spaces match a phrase. Use + or comma to require all terms across grade, load, discharge and other fields." style={{...input,background:"#07111f",borderColor:"#243953",width:"100%",paddingRight:34}}/>{search.length>0&&<button type="button" aria-label="Clear search" title="Clear search" onClick={()=>setSearch("")} style={{position:"absolute",right:7,top:"50%",transform:"translateY(-50%)",width:15,height:15,padding:0,display:"flex",alignItems:"center",justifyContent:"center",border:"none",borderRadius:"50%",background:"#1b3968",color:"#8fb7ee",cursor:"pointer",fontSize:12,lineHeight:1,fontWeight:700,zIndex:2}}>×</button>}</div><div className="qf-column-control" style={{flexShrink:0}}>   <button onClick={e=>{const r=e.currentTarget.getBoundingClientRect(),z=parseFloat(getComputedStyle(document.body).zoom||"1")||1,w=205*z,h=Math.min(430,innerHeight/z-40)*z,m=12;let l=Math.max(m,Math.min(r.right-w,innerWidth-w-m)),t=r.bottom+5;if(t+h>innerHeight-m)t=Math.max(m,r.top-h-5);setColsPos({left:l/z,top:t/z});setColsOpen(v=>!v)}} style={{...btn(),position:"relative",height:27,width:105,padding:"3px 26px 3px 9px",textAlign:"left"}}>Columns<span style={{position:"absolute",right:9,top:"50%",transform:"translateY(-52%)",fontSize:11}}>▼</span></button></div>
    {colsOpen&&<><div onClick={()=>setColsOpen(false)} style={{position:"fixed",inset:0,zIndex:29990}}/><div style={{position:"fixed",left:colsPos.left,top:colsPos.top,zIndex:29999,width:205,maxHeight:"calc(100vh - 32px)",overflowY:"auto",background:"#071223",border:"1px solid "+C.bd,borderRadius:7,padding:7,boxShadow:"0 12px 34px rgba(0,0,0,.7)"}}>{allCols.map(([k,l])=><label key={k} style={{display:"flex",gap:7,padding:5,fontSize:11,fontWeight:600}}><input type="checkbox" checked={visible.has(k)} onChange={()=>setVisible(p=>{const n=new Set(p);n.has(k)?n.delete(k):n.add(k);return n})}/>{l}</label>)}</div></>}
   </div>
   {deleteCargo&&<><div onClick={()=>{if(!deletingCargo){setDeleteCargo(null);setDeleteError("");}}} style={{position:"fixed",inset:0,zIndex:64990,background:"rgba(0,0,0,.08)"}}/><div style={{position:"fixed",left:"50%",bottom:28,transform:"translateX(-50%)",zIndex:65000,minWidth:330,maxWidth:"calc(100vw - 32px)",background:"#0b1728",border:"1px solid rgba(255,91,91,.65)",borderRadius:8,padding:"12px 14px",boxShadow:"0 14px 40px rgba(0,0,0,.55)",display:"flex",alignItems:"center",gap:12,flexWrap:"wrap"}}><span style={{fontSize:12,fontWeight:700,color:C.tx,marginRight:4}}>Delete {(deleteCargo.vessel||deleteCargo.charterer||"cargo").toUpperCase()} from database?</span><button disabled={deletingCargo} onClick={async()=>{if(deletingCargo)return;setDeletingCargo(true);setDeleteError("");try{const result=await onDelC(deleteCargo.id);if(result?.error)throw result.error;setSelected(prev=>{const next=new Set(prev);next.delete(deleteCargo.id);return next;});setDeleteCargo(null);}catch(error){console.error("Cargo deletion failed",error);setDeleteError(error?.message||"Could not delete cargo. Please try again.");}finally{setDeletingCargo(false);}}} style={{...btn(),background:deletingCargo?"#743939":"#c93e43",borderColor:"#c93e43",color:"#fff",padding:"6px 16px",opacity:deletingCargo?.65:1}}>{deletingCargo?"Deleting…":"Delete cargo"}</button><button disabled={deletingCargo} onClick={()=>{setDeleteCargo(null);setDeleteError("");}} style={{...btn(),padding:"6px 16px"}}>Cancel</button>{deleteError&&<div role="alert" style={{width:"100%",fontSize:11,color:"#ff8585"}}>{deleteError}</div>}</div></>}
+  {(result.busy||searchWaiting||actionBusy)&&<div role="status" style={{padding:"3px 10px",fontSize:11,color:C.faint}}>{actionBusy?"Retrieving cargoes for your action…":searchWaiting?"Searching…":advancedKey?"Loading matching cargoes / advanced analysis…":"Loading matching cargoes…"}</div>}
+  {result.error&&<div role="alert" style={{padding:"6px 10px",fontSize:11,color:C.red}}>Cargo search failed: {result.error} <button style={btn()} onClick={result.retryLoad}>Retry</button></div>}
+  {facetError&&<div role="alert" style={{padding:"3px 10px",fontSize:11,color:C.red}}>Cargo filter metadata unavailable: {facetError} <button style={btn()} onClick={()=>setFacetRetry(x=>x+1)}>Retry</button></div>}
+  {actionError&&<div role="alert" style={{padding:"3px 10px",fontSize:11,color:C.red}}>{actionError} <button style={btn()} onClick={()=>setActionError("")}>Dismiss</button></div>}
   <div style={POS_WRAP} className="pos-hover-rows qf-table-wrap">
    <style>{`.pos-hover-rows tr:hover{background:rgba(88,166,255,0.07)!important;}`}</style>
    <table className="qf-table" style={POS_TABLE}>
@@ -716,11 +751,11 @@ return String(x.id||"").localeCompare(String(y.id||""));})},[cargoes,section,hid
     })}<td style={{...POS_TD,textAlign:"center",padding:0,verticalAlign:"middle",lineHeight:0,position:"relative",overflow:"visible"}} onMouseLeave={()=>setHoverRowId(null)}>{editorInitials(c.entered_by)&&<span onMouseEnter={()=>showAudit(c.id)} title={`Original: ${c.entered_by||"Unknown"}`} style={{display:"inline-flex",alignItems:"center",justifyContent:"center",width:24,height:24,padding:0,margin:0,borderRadius:"50%",boxSizing:"border-box",fontSize:10,fontWeight:800,letterSpacing:"0.7px",lineHeight:"1",paddingTop:2,textAlign:"center",verticalAlign:"middle",color:(c.entered_by==="H"||editorInitials(c.entered_by)==="HH")?C.blue:C.green,border:"1px solid "+((c.entered_by==="H"||editorInitials(c.entered_by)==="HH")?"rgba(88,166,255,.55)":"rgba(67,233,123,.55)"),background:(c.entered_by==="H"||editorInitials(c.entered_by)==="HH")?"rgba(88,166,255,.08)":"rgba(67,233,123,.08)"}}>{editorInitials(c.entered_by)}</span>}{hoverRowId===c.id&&<div style={{position:"absolute",right:30,top:"100%",zIndex:30000,width:340,maxHeight:240,overflowY:"auto",padding:10,textAlign:"left",background:"#071223",border:"1px solid #3976b8",borderRadius:6,boxShadow:"0 12px 35px #000a",color:"#d9e8ff",fontSize:11,lineHeight:1.6}}><b>Original contributor: {c.entered_by||"—"}</b><div style={{color:"#79c0ff",marginTop:5}}>Edit history</div>{(auditRows[c.id]||[]).length?(auditRows[c.id]||[]).map((a,j)=><div key={j} style={{borderTop:"1px solid #26374c",padding:"5px 0"}}><b>{a.editor}</b> · {new Date(a.changed_at).toLocaleString("en-GB")}<div style={{textTransform:"none"}}>{cargoAuditChange(a)}</div></div>):<div>{auditError?"Audit table unavailable — run supplied SQL":"No edits recorded yet"}</div>}</div>}</td><td style={{...POS_TD,textAlign:"center",padding:"0 2px"}}><button onClick={()=>setDeleteCargo(c)} style={{border:0,background:"none",color:C.red,cursor:"pointer"}}>×</button></td></tr>})}</tbody>
    </table>
   </div>
-  {cargoTotal>cargoes.length&&<div style={{padding:"6px 10px",fontSize:11,color:C.faint}}>Loading cargo history: {cargoes.length.toLocaleString("nb-NO")} / {cargoTotal.toLocaleString("nb-NO")}…</div>}
-  {filtered.length > pageRows.length && (
+  {!result.busy&&!searchWaiting&&!result.error&&preferencesReady&&result.total===0&&<div style={{padding:"8px 10px",fontSize:11,color:C.faint}}>No matching cargoes</div>}
+  {result.hasMore && (
     <div style={{textAlign:"center",padding:"8px 0"}}>
-      <button onClick={()=>setPage(p=>p+1)} style={{...btn(),padding:"6px 18px",fontSize:11}}>
-        Show more ({filtered.length - pageRows.length} remaining)
+      <button disabled={result.busy||searchWaiting||Boolean(result.error)} onClick={result.loadMore} style={{...btn(),padding:"6px 18px",fontSize:11}}>
+        {result.busy?"Loading…":`Show more (${Math.max(0,result.total-pageRows.length).toLocaleString("nb-NO")} remaining)`}
       </button>
     </div>
   )}
