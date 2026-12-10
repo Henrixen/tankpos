@@ -14,10 +14,10 @@ const btn={background:C.bg3,border:'1px solid '+C.bd,color:C.tx,borderRadius:4,p
 
 export default function AISMap({selectedVessels=[],vessels=[],onAisVesselsChange}){
  const target=selectedVessels[0];
- const name=norm(typeof target==='object'?target?.vessel:target);
- const vessel=typeof target==='object'?target:vessels.find(v=>norm(v.vessel)===name);
- const imo=String(vessel?.imoNo||vessel?.imo_no||vessel?.imo||'');
- const identity=/^\d{7}$/.test(imo)?'imo:'+imo:name?'name:'+name:'';
+ const name=norm(typeof target==='object'?(target?.vessel||target?.vessel_name||target?.name):target);
+ const vessel=vessels.find(v=>[v.vessel,v._positionName,v.vessel_name].some(n=>norm(n)===name))|| (typeof target==='object'?target:null);
+ const imo=String(target?.imoNo||target?.imo_no||target?.imo||vessel?.imoNo||vessel?.imo_no||vessel?.imo||vessel?._brokerSource?.imo_no||'').trim();
+ const identity=/^\d{7}$/.test(imo)?'imo:'+imo:'';
  const [days,setDays]=useState(14),[revision,setRevision]=useState(0);
  const [result,setResult]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[mapError,setMapError]=useState(''),[ready,setReady]=useState(false);
  const host=useRef(null),mapRef=useRef(null),markerRef=useRef(null),force=useRef(false);
@@ -34,8 +34,7 @@ export default function AISMap({selectedVessels=[],vessels=[],onAisVesselsChange
   const timer=setTimeout(async()=>{
    try{
     const cutoff=new Date(Date.now()-days*86400000).toISOString().slice(0,19);
-    let q=supabase.from('positions_ais').select('datetime,latitude,longitude,destination,eta').gte('datetime',cutoff).order('datetime',{ascending:false}).limit(MAX_POINTS);
-    q=identity.startsWith('imo:')?q.eq('imo_no',imo):q.ilike('vessel_name',name.replace(/[\\%_]/g,x=>'\\'+x));
+    let q=supabase.from('positions_ais').select('datetime,latitude,longitude,destination,eta').eq('imo_no',imo).gte('datetime',cutoff).order('datetime',{ascending:false}).limit(MAX_POINTS);
     const {data,error}=await q.abortSignal(controller.signal);
     if(error)throw error;if(!alive)return;
     const rows=(data||[]).filter(valid).reverse();
@@ -78,12 +77,12 @@ export default function AISMap({selectedVessels=[],vessels=[],onAisVesselsChange
  },[ready,result,key,name]);
  return <div style={{height:'100%',minHeight:0,display:'flex',flexDirection:'column',background:C.bg2,color:C.tx,overflow:'hidden'}}>
   <div style={{display:'flex',alignItems:'center',gap:5,padding:'6px 8px',borderBottom:'1px solid '+C.bd,flexWrap:'wrap'}}>
-   <b style={{fontSize:11,color:C.blue,marginRight:'auto'}}>{name||'AIS · select a vessel'}</b>
+   <b style={{fontSize:11,color:C.blue,marginRight:'auto'}}>{name||'AIS · select a vessel'}{identity?' · IMO '+imo:''}</b>
    {[1,3,7,14,30].map(d=><button key={d} style={{...btn,background:d===days?'#24517d':btn.background}} onClick={()=>setDays(d)}>{d}D</button>)}
    <button style={btn} disabled={!identity||busy} onClick={()=>{force.current=true;setRevision(v=>v+1)}} title="Refresh selected vessel only">↻</button>
   </div>
   <div style={{flex:1,minHeight:0,position:'relative'}}><div ref={host} style={{position:'absolute',inset:0}}/>
-   <div style={{position:'absolute',top:8,left:8,maxWidth:'75%',background:'#0b172aeb',borderRadius:4,padding:'5px 8px',fontSize:10,pointerEvents:'none',color:'#b6d4ef'}}>{mapError?'Map: '+mapError:!identity?'Click a vessel in Positions to view its track':error?'AIS: '+error:busy?'Loading selected vessel…':!last?'No AIS reports in selected period':`${points.length}${points.length===MAX_POINTS?'+':''} reports · latest ${String(last.datetime).replace('T',' ')} UTC`}</div>
+   <div style={{position:'absolute',top:8,left:8,maxWidth:'75%',background:'#0b172aeb',borderRadius:4,padding:'5px 8px',fontSize:10,pointerEvents:'none',color:'#b6d4ef'}}>{mapError?'Map: '+mapError:!identity?(name?'No IMO number available for '+name:'Click a vessel in Positions to view its track'):error?'AIS: '+error:busy?'Loading selected vessel…':!last?'No AIS reports in selected period':`${points.length}${points.length===MAX_POINTS?'+':''} reports · latest ${String(last.datetime).replace('T',' ')} UTC`}</div>
   </div>
   <div style={{fontSize:10,padding:'5px 8px',borderTop:'1px solid '+C.bd,color:C.dim}}>{last?`${last.destination||'Destination unknown'}${last.eta?' · ETA '+last.eta:''} · recorded points, not navigational route`:'On demand · no background AIS downloads'}</div>
  </div>;
