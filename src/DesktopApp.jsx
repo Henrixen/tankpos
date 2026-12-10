@@ -13,6 +13,7 @@ import { C, OP_COLORS, isMobile } from "./constants";
 import { toTCase, fmtN, isOpenPPT, classifyRegion, daysBetween, normaliseQty, fmtDateShort, fmtFreight, calcVoyage, calcEuEts } from "./utils";
 import { loadHistory } from "./supabaseHelpers";
 import { supabase } from "./supabaseclient";
+import {fetchAllCargoes,useCargoHistorySnapshot,useCargoRevision} from "./cargoQueries";
 import {PositionSubTags,matchLegacyInterUKC,useSeedPositionSubTags} from "./PositionSubTags";
 import {PositionHistory,positionEditor,positionIMO} from "./PositionHistory";
 import {brokerLogin,useBrokerActivity,useWorkspacePreferences,BrokerActivity,BrokerConflictDialog,personalCacheGet,personalCacheSet,personalCacheRemove} from "./BrokerWorkspace";
@@ -1452,7 +1453,7 @@ function OpenPortAreaMap({selected,onToggle,areas}){
  </div>;
 }
 
-function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onUpdateV,onRenameV,onUpdateC,onAddVessels,onAddCargoes,onAddV,onAddC,onDelV,onDelC,hasMore,onLoadMore,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB,externalPositionsFileDate,offlineIndicator,mobile:mobileProp,onToggleLayout,layoutOverride}){
+function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onCargoRows,onCargoTotal,onUpdateV,onRenameV,onUpdateC,onAddVessels,onAddCargoes,onAddV,onAddC,onDelV,onDelC,hasMore,onLoadMore,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB,externalPositionsFileDate,offlineIndicator,mobile:mobileProp,onToggleLayout,layoutOverride}){
   const [maritimeAreas,setMaritimeAreas]=useState(readMaritimeRegions);
   useEffect(()=>{
     let alive=true;
@@ -1588,6 +1589,12 @@ function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onUpdateV,onRenam
   },[unlocked]);
   // ────────────────────────────────────────────────────────────────────────
   const [tab,setTab]=useState(()=>guestMode?"pos":"pos");
+  // Legacy consumers needing the whole archive get an explicit, shared
+  // in-memory snapshot, not the current paginated Cargoes results.
+  const cargoHistory=useCargoHistorySnapshot();
+  const [aiCargoOpen,setAiCargoOpen]=useState(false);
+  const cargoHistoryButton={fontSize:11,fontWeight:700,padding:"5px 9px",border:"1px solid #34577b",background:"#10223b",color:"#b7d9fa",borderRadius:5,cursor:"pointer",fontFamily:"inherit"};
+  useEffect(()=>{if(unlocked&&tab==="matrix")cargoHistory.load();},[unlocked,tab,cargoHistory.load]);
   // Mount expensive tabs on first visit, then retain their state when switching away.
   const [visitedHeavyTabs,setVisitedHeavyTabs]=useState(()=>new Set());
   useEffect(()=>{if(tab==="fix"||tab==="fleet")setVisitedHeavyTabs(prev=>prev.has(tab)?prev:new Set([...prev,tab]));},[tab]);
@@ -1774,49 +1781,8 @@ const [vesselAgeFilter,setVesselAgeFilter]=useState("");
     const sun=new Date(mon);sun.setDate(mon.getDate()+6);
     return[mon,sun];
   }
-  const [thisWeekMon,thisWeekSun]=useMemo(()=>getWeekBounds(0),[]);
-  const [lastWeekMon,lastWeekSun]=useMemo(()=>getWeekBounds(-1),[]);
-  // Accurate week counts from DB (not just the first 200 loaded)
-  const [weekCounts,setWeekCounts]=useState({thisWk:0,lastWk:0});
-  const [graphMonthlyData,setGraphMonthlyData]=useState([]); // [{year,month,count}] from DB
-
-  useEffect(()=>{
-    async function fetchWeekCounts(){
-      const fmt=d=>d.toISOString().slice(0,10);
-      const[{count:tw},{count:lw}]=await Promise.all([
-        supabase.from("cargoes").select("*",{count:"exact",head:true}).gte("updated",fmt(thisWeekMon)).lte("updated",fmt(thisWeekSun)+"T23:59:59"),
-        supabase.from("cargoes").select("*",{count:"exact",head:true}).gte("updated",fmt(lastWeekMon)).lte("updated",fmt(lastWeekSun)+"T23:59:59"),
-      ]);
-      setWeekCounts({thisWk:tw||0,lastWk:lw||0});
-    }
-    fetchWeekCounts();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[]);
-
-  // Fetch monthly cargo counts — query month-by-month using date ranges (avoids field-level RLS issues)
-  useEffect(()=>{
-    async function fetchMonthly(){
-      const now=new Date();
-      const buckets=[];
-      // Go back 24 months from now
-      for(let i=23;i>=0;i--){
-        const d=new Date(now.getFullYear(),now.getMonth()-i,1);
-        const nextD=new Date(d.getFullYear(),d.getMonth()+1,1);
-        const from=d.toISOString().slice(0,10);
-        const to=nextD.toISOString().slice(0,10);
-        const{count,error}=await supabase.from("cargoes")
-          .select("*",{count:"exact",head:true})
-          .gte("updated",from)
-          .lt("updated",to);
-        if(!error) buckets.push({year:d.getFullYear(),month:d.getMonth(),count:count||0});
-      }
-      const nonZero=buckets.filter(b=>b.count>0);
-      console.log("fetchMonthly: buckets=",buckets.length,"nonZero=",nonZero.length,"sample=",nonZero.slice(-3));
-      if(nonZero.length>0) setGraphMonthlyData(buckets.filter((_,i)=>i>=buckets.findIndex(b=>b.count>0)));
-    }
-    fetchMonthly();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  },[]);
+  // Removed unused weekly/monthly count effects (26 requests on every login).
+  // CargoesMaster loads the existing monthly aggregate RPC when its chart opens.
   function inRange(dateStr,from,to){if(!dateStr)return false;const d=new Date(dateStr);d.setHours(0,0,0,0);return d>=from&&d<=to;}
   const CARGO_COLUMN_KEYS=["select","status","vessel","charterer","qty","cargo","load","disch","from","to","freight","comment","tag","updated","badge","delete"];
   const QF_COLUMN_KEYS=["select","status","ex_region","to_region","p_and_c","intelligence","vessel","charterer","qty","cargo","load","disch","from","to","freight","comment","tag","source","updated","badge","delete"];
@@ -2926,7 +2892,20 @@ const filtV=useMemo(()=>{
     return()=>document.removeEventListener("mousedown",closeOnOutside);
   },[selV]);
 
-  const selFixes=sel?cargoes.filter(c=>c.vessel&&c.vessel.toLowerCase()===sel.toLowerCase()):[];
+  // Vessel fixture history is queried by name only when its popout is open.
+  const cargoHistoryRevision=useCargoRevision();
+  const [fixtureHistory,setFixtureHistory]=useState({name:null,rows:[],busy:false,error:""});
+  const [fixtureRetry,setFixtureRetry]=useState(0);
+  useEffect(()=>{
+    if(!unlocked||tab!=="pos"||!sel){setFixtureHistory({name:null,rows:[],busy:false,error:""});return;}
+    const controller=new AbortController();let active=true;
+    setFixtureHistory(prev=>({name:sel,rows:prev.name===sel?prev.rows:[],busy:true,error:""}));
+    fetchAllCargoes({vesselExact:sel,sort:"added",dir:-1},{signal:controller.signal}).then(rows=>{
+      if(active)setFixtureHistory({name:sel,rows,busy:false,error:""});
+    }).catch(error=>{if(active&&!controller.signal.aborted)setFixtureHistory(prev=>({...prev,busy:false,error:error.message||String(error)}));});
+    return()=>{active=false;controller.abort();};
+  },[unlocked,tab,sel,cargoHistoryRevision,fixtureRetry]);
+  const selFixes=fixtureHistory.name===sel?fixtureHistory.rows:[];
   const cTokens=brokerSearchTerms(cSearch);
   const filtC=useMemo(()=>{
     const now=new Date();
@@ -3215,7 +3194,15 @@ const filtV=useMemo(()=>{
           {/* ASK AI — hidden on mobile (too small) */}
           {!mobile&&(!guestMode||quickAccess.includes("ask_ai"))&&(
             <div style={{flex:"0 1 27%",minWidth:0,position:"relative",paddingBottom:10}}>
-              <Suspense fallback={null}><AskAIStrip vessels={vessels} cargoes={cargoes} intelItems={intelItems}/></Suspense>
+              {!aiCargoOpen?<button style={{...cargoHistoryButton,width:"100%"}} disabled={!unlocked} title="Load cargo history only when you want to use Ask AI" onClick={()=>{setAiCargoOpen(true);cargoHistory.load();}}>ASK AI</button>:<>
+                {cargoHistory.rows!==null?<Suspense fallback={null}><AskAIStrip vessels={vessels} cargoes={cargoHistory.rows} intelItems={intelItems}/></Suspense>:<div style={{fontSize:11,color:C.faint}}>{cargoHistory.busy?"Loading cargo history for Ask AI…":cargoHistory.error||"Cargo history not loaded"}</div>}
+                <div style={{display:"flex",gap:5,alignItems:"center",fontSize:10,marginTop:3}}>
+                  {cargoHistory.stale&&<span style={{color:C.amber}}>Cargo history may be stale after reconnect.</span>}
+                  {cargoHistory.error&&cargoHistory.rows!==null&&<span style={{color:C.red}}>{cargoHistory.error}</span>}
+                  {(cargoHistory.stale||cargoHistory.error||cargoHistory.rows===null)&&<button disabled={cargoHistory.busy} style={cargoHistoryButton} onClick={()=>cargoHistory.load(true)}>{cargoHistory.busy?"Loading…":"Refresh history"}</button>}
+                  <button style={{...cargoHistoryButton,marginLeft:"auto",padding:"2px 6px"}} onClick={()=>setAiCargoOpen(false)}>Close</button>
+                </div>
+              </>}
             </div>
           )}
           {!mobile&&<div style={{width:1,background:"rgba(58,130,246,0.15)",alignSelf:"stretch",margin:"0 4px"}}/>}
@@ -4218,6 +4205,8 @@ const filtV=useMemo(()=>{
 
                         <PositionHistory vessel={selV}/>
 
+                        {fixtureHistory.name===sel&&fixtureHistory.busy&&<div style={{fontSize:11,color:C.faint}}>Loading vessel fixtures…</div>}
+                        {fixtureHistory.name===sel&&fixtureHistory.error&&<div style={{fontSize:11,color:C.red}}>Fixture history: {fixtureHistory.error} <button style={cargoHistoryButton} onClick={()=>setFixtureRetry(n=>n+1)}>Retry</button></div>}
                         {selFixes.length > 0 && (
                           <>
                             <div style={{fontSize:12,fontWeight:700,color:C.faint,textTransform:"uppercase",letterSpacing:"0.09em",padding:"6px 0 3px",borderBottom:"1px solid "+C.bd2}}>
@@ -4299,7 +4288,7 @@ const filtV=useMemo(()=>{
         {tab==="cargo2"&&(
           <Suspense fallback={<TabFallback/>}>
             <CargoesMaster
-              vessels={vessels} cargoes={cargoes} cargoTotal={cargoTotal}
+              vessels={vessels} cargoes={cargoes} cargoTotal={cargoTotal} onCargoRows={onCargoRows} onCargoTotal={onCargoTotal}
               onUpdateC={onUpdateC} onAddCargoes={onAddCargoes} onAddC={onAddC}
               onDelC={onDelC} onAddVessels={onAddVessels} onCargoSearch={onCargoSearch}
             />
@@ -4336,11 +4325,13 @@ const filtV=useMemo(()=>{
         )}
 
         {/* ── MATRIX — separate, lazy-loaded VoyageMatrix component ── */}
-        {tab==="matrix"&&(
-          <Suspense fallback={<TabFallback/>}>
-            <VoyageMatrix vessels={vessels} cargoes={cargoes}/>
-          </Suspense>
-        )}
+        {tab==="matrix"&&(<>
+          {(cargoHistory.busy||cargoHistory.error||cargoHistory.stale||cargoHistory.rows===null)&&<div role="status" style={{display:"flex",alignItems:"center",gap:8,padding:8,marginBottom:6,background:C.bg2,border:"1px solid "+C.bd,borderRadius:6,fontSize:11,color:cargoHistory.error?C.red:C.faint}}>
+            <span>{cargoHistory.busy?"Loading full cargo history for Matrix (on demand)…":cargoHistory.error|| (cargoHistory.stale?"Cargo history may be stale after reconnect.":"Cargo history has not loaded yet.")}</span>
+            {!cargoHistory.busy&&<button style={cargoHistoryButton} onClick={()=>cargoHistory.load(true)}>Refresh history</button>}
+          </div>}
+          {cargoHistory.rows!==null&&<Suspense fallback={<TabFallback/>}><VoyageMatrix vessels={vessels} cargoes={cargoHistory.rows}/></Suspense>}
+        </>)}
 
         {/* ── ARB MARKET ── */}
         {tab==="arb"&&(!guestMode||userTabs.includes("arb"))&&<Suspense fallback={<TabFallback/>}><ArbMarket/></Suspense>}
