@@ -8,13 +8,17 @@ function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), on
   // Four forward-opening bars. Each bar is the current 7-report average;
   // the small arrow marks the equivalent 7-report average around 30 days ago.
   const [historyRows,setHistoryRows]=React.useState([]);
-  const [loadingHistory,setLoadingHistory]=React.useState(true);
+  const [loadingHistory,setLoadingHistory]=React.useState(false);
   const [activeSeg,setActiveSeg]=React.useState(new Set(FW_SEGMENTS.map(s=>s.key)));
 
+  const [historyRequested,setHistoryRequested]=React.useState(false);
+  const [historyError,setHistoryError]=React.useState("");
   React.useEffect(()=>{
+    if(!historyRequested)return;
     let alive=true;
     (async()=>{
       setLoadingHistory(true);
+      setHistoryError("");
       const since=new Date();
       since.setHours(0,0,0,0);
       since.setDate(since.getDate()-45);
@@ -28,7 +32,7 @@ function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), on
           .not("last_update_spotship","is",null)
           .order("last_update_spotship",{ascending:false})
           .range(from,from+PAGE-1);
-        if(error){console.error("OpeningBreakdown history fetch:",error);break;}
+        if(error){if(alive){setHistoryError(error.message||"History unavailable");setLoadingHistory(false);}return;}
         all=all.concat(data||[]);
         if(!data||data.length<PAGE)done=true;else from+=PAGE;
         if(from>80000)done=true;
@@ -36,7 +40,7 @@ function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), on
       if(alive){setHistoryRows(all);setLoadingHistory(false);}
     })();
     return()=>{alive=false;};
-  },[]);
+  },[historyRequested]);
 
   const bucketDefs=[
     {label:"Open today/tomorrow",sublabel:"PPT",col:"#2ecc71",test:d=>d<=1},
@@ -110,9 +114,7 @@ function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), on
             style={{fontSize:10,fontWeight:700,padding:"2px 7px",flex:"0 0 auto",borderRadius:4,cursor:"pointer",fontFamily:"inherit",border:"1px solid "+(on?s.color:"rgba(88,166,255,0.15)"),background:on?s.color+"22":"transparent",color:on?s.color:"rgba(140,170,210,0.35)"}}>{s.label}</button>;
         })}
       </div>
-      {false&&loadingHistory?(
-        <div style={{flex:1,display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,color:C.faint}}>Loading…</div>
-      ):!comparison?(
+      {!comparison?(
         <div style={{flex:1,display:"flex",alignItems:"center",justifyContent:"center",fontSize:11,color:C.faint}}>No historical positions available</div>
       ):(
         <div style={{display:"flex",gap:12,flex:1,minHeight:0,padding:"0 10px"}}>
@@ -138,7 +140,7 @@ function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), on
           })}
         </div>
       )}
-      {!loadingHistory&&comparison&&<div style={{fontSize:8.5,color:"rgba(150,180,220,0.62)",whiteSpace:"nowrap",marginTop:2,lineHeight:"11px",minHeight:11,textAlign:"center",width:"100%"}}>
+      {comparison&&<div style={{fontSize:8.5,color:"rgba(150,180,220,0.62)",whiteSpace:"nowrap",marginTop:2,lineHeight:"11px",minHeight:11,textAlign:"center",width:"100%"}}>
         <span style={{color:"#58a6ff",fontWeight:700}}>■</span> Current {comparison.currentLabel}
         <span style={{marginLeft:9,color:"rgba(190,205,225,0.78)",fontWeight:700}}>◀</span> 30d ago {comparison.oldLabel}
       </div>}
