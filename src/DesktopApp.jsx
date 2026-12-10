@@ -37,13 +37,8 @@ const FixingWindowChart = React.lazy(()=>import("./PositionsHelpers").then(m=>({
 const ExportPanel    = React.lazy(()=>import("./PositionsHelpers").then(m=>({default:m.ExportPanel})));
 const IntelVault     = React.lazy(()=>import("./IntelVault"));
 const IntelVaultStrip = React.lazy(()=>import("./IntelVault").then(m=>({default:m.IntelVaultStrip})));
-// AIS downloads are paused: do not mount/import the live map or its polling effects.
-function AISMap(){
-  return <div style={{height:"100%",minHeight:180,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:8,background:C.bg2,color:C.dim}}>
-    <span style={{fontSize:13,fontWeight:600}}>AIS paused</span>
-    <span style={{fontSize:11}}>AIS downloads are disabled.</span>
-  </div>;
-}
+const AISMap = React.lazy(()=>import("./AISMap"));
+
 const MatrixTable    = React.lazy(()=>import("./components/ui/MatrixTable"));
 const VoyageMatrix   = React.lazy(()=>import("./VoyageMatrix"));
 const NotesTab       = React.lazy(()=>import("./NotesTab"));
@@ -3596,7 +3591,7 @@ const filtV=useMemo(()=>{
   <div style={{display:positionsRightCollapsed?"none":undefined,width:`calc(${positionsVisibleWidths[2]}% - 12px)`,minWidth:0}}>
     <TabbedPanel tabs={["Map","Regional Snapshot","Positions Preview"]} active={aisPanelTab} onChange={setAisPanelTab} height={460}>
       {aisPanelTab==="Map" ? (
-        <Suspense fallback={null}><AISMap selectedVessels={selectedAISVessels} vessels={vessels} onAisVesselsChange={setAisVesselSet}/></Suspense>
+        !positionsRightCollapsed&&<Suspense fallback={null}><AISMap selectedVessels={selectedAISVessels} vessels={vessels} onAisVesselsChange={setAisVesselSet}/></Suspense>
       ) : aisPanelTab==="Positions Preview" ? (
         <div style={{height:"100%",overflow:"auto",background:C.bg2}}>
           <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:6,padding:"8px 9px",borderBottom:"1px solid "+C.bd,background:C.bg3}}>
@@ -4026,7 +4021,7 @@ const filtV=useMemo(()=>{
         style={mobile?{minWidth:MOBILE_VESSEL_W,maxWidth:MOBILE_VESSEL_W,whiteSpace:"nowrap"}:undefined}
       />
 
-      <td style={{padding:"2px 3px",textAlign:"center",verticalAlign:"middle",borderBottom:"1px solid rgba(255,255,255,0.035)"}} title={aisVesselSet.has((v.vessel||"").toUpperCase().trim())?"AIS data available":"No AIS data"}>
+      <td style={{padding:"2px 3px",textAlign:"center",verticalAlign:"middle",borderBottom:"1px solid rgba(255,255,255,0.035)"}} title={aisVesselSet.has((v.vessel||"").toUpperCase().trim())?"AIS data available":"AIS not loaded or no data returned"}>
         <span style={{display:"inline-block",width:6,height:6,borderRadius:"50%",
           background:aisVesselSet.has((v.vessel||"").toUpperCase().trim())?"#4ade80":"rgba(120,160,220,0.15)"}}/>
       </td>
