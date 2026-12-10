@@ -2,7 +2,8 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { supabase } from "./supabaseclient";
 import { isMobile } from "./constants";
-import { enrichV, normaliseCargo as normaliseCargoBase, mergeVessels, toISODate } from "./utils";
+import { enrichV, mergeVessels, toISODate } from "./utils";
+import {mapCargoRow as normaliseCargo,publishCargoChanges} from "./cargoQueries";
 import { saveV, saveSnapshot, loadHistory } from "./supabaseHelpers";
 import { v4 as uuidv4 } from 'uuid';
 import DesktopApp from "./DesktopApp";
@@ -13,7 +14,6 @@ import {mapBrokerPosition as mapPositionBase,applyBrokerOverride as applyOverrid
 import {dedupePositions,positionEditor,selectPositionOverrides} from "./PositionHistory";
 const mapBrokerPosition=r=>({...mapPositionBase(r),entered_by:r.entered_by||null});
 const applyBrokerOverride=(v,o)=>{const merged=applyOverrideBase(v,o);const source=v._brokerSource||{};const baseTime=source.updated_at||v._brokerSourceUpdatedAt||v.updatedAt||"";const positionTime=o?.position_updated_at;return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:positionTime&&Date.parse(positionTime)>Date.parse(baseTime||"1970-01-01")?positionTime:baseTime,entered_by:o?.entered_by||v.entered_by||null};};
-const normaliseCargo=r=>({...r,...normaliseCargoBase(r),entered_by:r.entered_by??null,_brokerRaw:{...r}});
 // Identity is tab-local. Never trust parser metadata or shared localStorage.
 function requireCargoSession(){
   const session=getBrokerSession();
@@ -48,8 +48,7 @@ export default function TankPos(){
   const [positionsReady,setPositionsReady]=useState(false);
   const [cargoes,setCargoes]=useState([]);
   const [cargoTotal,setCargoTotal]=useState(0);
-  const [hasMore,setHasMore]=useState(false);
-  const searchTimer=useRef(null);
+  const hasMore=false; // Legacy hidden Cargoes tab; active tab owns server pagination.
   const vesselsRef=useRef([]);
   const cargoesRef=useRef([]);
   cargoesRef.current=cargoes;
@@ -93,15 +92,12 @@ export default function TankPos(){
     console.log("vesselDB loaded on demand:", allRows.length);
   }
 
-  function onCargoSearch(term){
-    clearTimeout(searchTimer.current);
-    // CargoesMaster filters the fully loaded dataset locally.
-    // Never replace it with a truncated server search result.
-  }
-  // Load vessels from local storage, cargoes from Supabase
+  // CargoesMaster requests its first page only after the Cargoes tab opens.
+  // Position loading is unchanged in this step.
+  function onCargoSearch(){} // legacy hidden caller
   useEffect(()=>{
-  initialRead.current=Promise.all([fetchPositions(),fetchCargoes()]);
-},[]);
+    initialRead.current=fetchPositions();
+  },[]);
 
   // Auto-load vesselDB on startup
   useEffect(() => {
@@ -110,30 +106,21 @@ export default function TankPos(){
 
   useEffect(()=>{const fn=()=>setMobile(isMobile());window.addEventListener("resize",fn);return()=>window.removeEventListener("resize",fn);},[]);
 
-  // Supabase/PostgREST returns at most 1,000 rows per request. Fetch every
-  // batch so searches, initials and other filters operate on the full dataset.
-  const cargoLoadToken=useRef(0);
-  async function fetchCargoes(searchTerm=""){
-    const token=++cargoLoadToken.current;
-    const batchSize=1000;
-    let offset=0;
-    let all=[];
-    setHasMore(true);
-    while(true){
-      const {data,error}=await supabase.from("cargoes").select("*")
-        .order("updated",{ascending:false})
-        .order("id",{ascending:true})
-        .range(offset,offset+batchSize-1);
-      if(token!==cargoLoadToken.current)return;
-      if(error){console.error("Cargo loading failed",error);setHasMore(false);return;}
-      const rows=data||[];
-      all.push(...rows.map(normaliseCargo));
-      setCargoes([...all]);
-      offset+=rows.length;
-      if(rows.length<batchSize)break;
+  // Store only the currently requested cargo page(s) for optimistic edits.
+  // Other modules fetch their own history on demand through cargoQueries.
+  const onCargoRows=useCallback((rows,append=false)=>{
+    const previous=new Map(cargoesRef.current.map(c=>[String(c.id),c]));
+    const next=new Map(append?previous:[]);
+    for(const row of rows){
+      const id=String(row.id),old=previous.get(id);
+      const pending=old&&[...cargoCellQueueRef.current.keys()].some(k=>k.startsWith(id+":"));
+      const oldTime=Date.parse(old?._brokerRaw?.changed||old?._brokerRaw?.updated||0);
+      const newTime=Date.parse(row._brokerRaw?.changed||row._brokerRaw?.updated||0);
+      // A search response must never undo a more recent confirmed or pending edit.
+      next.set(id,old&&(pending||(Number.isFinite(oldTime)&&Number.isFinite(newTime)&&oldTime>newTime))?old:row);
     }
-    if(token===cargoLoadToken.current){setHasMore(false);setCargoTotal(all.length);}
-  }
+    const result=[...next.values()];cargoesRef.current=result;setCargoes(result);
+  },[]);
 
   async function fetchPositions(){
   // The positions_latest view can fail transiently during startup (for example
@@ -194,7 +181,7 @@ export default function TankPos(){
   setPositionsReady(true);
 }
   async function loadMoreCargoes(){
-    // All pages are loaded by fetchCargoes; kept for legacy callers.
+    // Retained only for the disabled legacy Cargoes tab.
     return;
   }
 
@@ -288,7 +275,7 @@ export default function TankPos(){
   // Supabase remains authoritative, but the editor never waits for the network to paint.
   const cargoCellQueueRef=useRef(new Map());
   const cargoCellVersionRef=useRef(new Map());
-  const updateC=useCallback((id,field,value)=>{
+  const updateC=useCallback((id,field,value,sourceRow=null)=>{
     if(["entered_by","added","id"].includes(field))return Promise.resolve(false);
     let currentSession;
     try{currentSession=requireCargoSession().session;}catch(error){alert(error.message);return Promise.resolve(false);}
@@ -303,7 +290,8 @@ export default function TankPos(){
       const dt=new Date(dbValue+"T12:00:00");
       return dt.toLocaleDateString("en-GB",{day:"2-digit",month:"short"});
     })():value;
-    const baseRow=cargoesRef.current.find(c=>String(c.id)===String(id));
+    const baseRow=cargoesRef.current.find(c=>String(c.id)===String(id))||sourceRow;
+    if(!baseRow?._brokerRaw){alert("Cargo is no longer loaded. Search for it again before editing.");return Promise.resolve(false);}
     const previous=baseRow?.[field];
     const version=(cargoCellVersionRef.current.get(key)||0)+1;
     cargoCellVersionRef.current.set(key,version);
@@ -321,12 +309,13 @@ export default function TankPos(){
         let result=await brokerRpc("broker_cargo_patch",{p_token:currentSession.token,p_id:String(id),p_field:field,p_value:dbValue,p_expected:expected});
         while(result?.conflict){
           const overwrite=await chooseBrokerConflict({record:baseRow?.vessel||baseRow?.charterer||String(id),field,mine:value,theirs:result.current});
-          if(!overwrite){ownCargoAcks.current.set(key,result.current??null);setCargoes(prev=>prev.map(c=>String(c.id)===String(id)?normaliseCargo(result.row):c));return false;}
+          if(!overwrite){ownCargoAcks.current.set(key,result.current??null);setCargoes(prev=>prev.map(c=>String(c.id)===String(id)?normaliseCargo(result.row):c));publishCargoChanges(result.row?.id!=null?[{eventType:"UPDATE",new:result.row}]:null);return false;}
           expected=result.current;
           result=await brokerRpc("broker_cargo_patch",{p_token:currentSession.token,p_id:String(id),p_field:field,p_value:dbValue,p_expected:expected});
         }
         ownCargoAcks.current.set(key,result.row?.[field]??null);
         setCargoes(prev=>prev.map(c=>String(c.id)===String(id)?{...c,_brokerRaw:result.row}:c));
+        publishCargoChanges(result.row?.id!=null?[{eventType:"UPDATE",new:result.row}]:null);
       }catch(error){
         if(cargoCellVersionRef.current.get(key)===version)setCargoes(prev=>prev.map(c=>String(c.id)===String(id)&&c[field]===displayValue?{...c,[field]:previous}:c));
         alert(`Cargo NOT saved (${field}): ${error.message}`);throw error;
@@ -454,7 +443,7 @@ export default function TankPos(){
       for(const c of saved)byId.set(String(c.id),c);
       return [...byId.values()];
     });
-    setCargoTotal(prev=>prev+saved.filter(c=>!cargoes.some(old=>String(old.id)===String(c.id))).length);
+    publishCargoChanges(data.map(row=>({eventType:"INSERT",new:row})));
     return saved.length;
   },[cargoes]);
 
@@ -503,7 +492,7 @@ export default function TankPos(){
     }
     const saved=normaliseCargo(data[0]);
     setCargoes(prev=>[saved,...prev.filter(x=>String(x.id)!==String(saved.id))]);
-    setCargoTotal(prev=>prev+1);
+    publishCargoChanges([{eventType:"INSERT",new:data[0]}]);
     if(saved.status==="FIXED"&&saved.vessel&&saved.disch){setVessels(prev=>{const next=prev.map(v=>v.vessel?.toLowerCase()!==saved.vessel.toLowerCase()?v:{...v,openPort:saved.disch});saveV(next);return next;});}
     return saved;
   },[]);
@@ -529,18 +518,14 @@ export default function TankPos(){
   }
 },[]);
   const delC=useCallback(async(id)=>{
-    setCargoes(prev=>id==="__ALLCARGO__"?[]:prev.filter(c=>c.id!==id));
-    setCargoTotal(prev=>id==="__ALLCARGO__"?0:Math.max(0,prev-1));
-    if(id==="__ALLCARGO__"){
-      const{error}=await supabase.from("cargoes").delete().neq("id","__none__");
-      if(error)console.error("delC all error:",error);
-    } else {
-      const{error}=await supabase.from("cargoes").delete().eq("id",id);
-      if(error){
-        console.error("delC error:",error,id);
-        alert("Delete failed: "+error.message+" (id: "+id+")");
-      }
-    }
+    // Confirm the deletion first. Preserve the existing delete handler contract.
+    const all=id==="__ALLCARGO__";
+    const request=supabase.from("cargoes").delete();
+    const {error}=await (all?request.neq("id","__none__"):request.eq("id",id));
+    if(error)throw new Error(error.message||"Cargo deletion failed");
+    setCargoes(prev=>all?[]:prev.filter(c=>String(c.id)!==String(id)));
+    publishCargoChanges(all?null:[{eventType:"DELETE",old:{id}}]);
+    return true;
   },[]);
 
   async function liveCargoEvents(events){
@@ -548,9 +533,16 @@ export default function TankPos(){
       const next=new Map(cargoesRef.current.map(c=>[String(c.id),c]));
       for(const event of events){
         const row=event.eventType==='DELETE'?event.old:event.new,key=String(row?.id);
-        if(event.eventType==='DELETE')next.delete(key);else if(row?.id!=null){const old=next.get(key);if(!old||!(Date.parse(old._brokerRaw?.updated)>Date.parse(row.updated)))next.set(key,normaliseCargo(row));}
+        if(event.eventType==='DELETE')next.delete(key);
+        else if(row?.id!=null&&next.has(key)){
+          const old=next.get(key),a=Date.parse(old._brokerRaw?.changed||old._brokerRaw?.updated||0),b=Date.parse(row.changed||row.updated||0);
+          if(!(Number.isFinite(a)&&Number.isFinite(b)&&a>b))next.set(key,normaliseCargo(row));
+        }
       }
-      const rows=[...next.values()];cargoesRef.current=rows;setCargoes(rows);setCargoTotal(rows.length);
+      const rows=[...next.values()];cargoesRef.current=rows;setCargoes(rows);
+      // Unknown/new rows are not appended blindly. Only the active page is
+      // revalidated, which also handles changes that enter/leave its filters.
+      publishCargoChanges(events);
     });
   }
   async function livePositions(identities){
@@ -594,13 +586,10 @@ export default function TankPos(){
   }
   async function brokerReconcile(){
     await initialRead.current;
-    const meta=async(table,columns)=>{
-      const all=[];for(let from=0;;from+=1000){const {data,error}=await supabase.from(table).select(columns).order(table==='cargoes'?'id':'vessel_name',{ascending:true}).range(from,from+999);if(error)throw new Error(table+' metadata: '+error.message);all.push(...(data||[]));if(!data||data.length<1000)break;}return all;
-    };
-    // Metadata only after subscribing/reconnecting or returning to the page.
-    // Normal live events do not re-download the full tables.
+    // No full cargo metadata scan on login, tab visibility or reconnect.
+    // Active Cargoes pages revalidate; optional legacy snapshots become stale.
+    publishCargoChanges();
     const catchupStarted=new Date().toISOString();
-    const currentCargo=new Map(cargoesRef.current.map(c=>[String(c.id),c]));
     const changed=async(table,column)=>{
       const all=[];for(let offset=0;;offset+=500){
         const {data,error}=await supabase.from(table).select('vessel_name,'+column).gte(column,positionSyncSince.current).order(column,{ascending:true}).order('vessel_name',{ascending:true}).range(offset,offset+499);
@@ -609,12 +598,7 @@ export default function TankPos(){
       }return all;
     };
     // Query changed base records, never repeatedly sort/page the unified view.
-    const [cm,manual,external,om]=await Promise.all([meta('cargoes','id,updated'),changed('positions','updated_at'),changed('positions_external','last_update_spotship'),changed('vessel_overrides','updated_at')]);
-    const cargoIds=new Set(cm.map(c=>String(c.id))),cargoChanges=[];
-    for(const c of cm){const old=currentCargo.get(String(c.id));if(!old||old._brokerRaw?.updated!==c.updated)cargoChanges.push(c.id);}
-    const events=[...currentCargo.values()].filter(c=>!cargoIds.has(String(c.id))).map(c=>({eventType:'DELETE',old:{id:c.id}}));
-    for(let i=0;i<cargoChanges.length;i+=100){const {data,error}=await supabase.from('cargoes').select('*').in('id',cargoChanges.slice(i,i+100));if(error)throw error;(data||[]).forEach(row=>events.push({eventType:'UPDATE',new:row}));}
-    if(events.length)await liveCargoEvents(events);
+    const [manual,external,om]=await Promise.all([changed('positions','updated_at'),changed('positions_external','last_update_spotship'),changed('vessel_overrides','updated_at')]);
     const changes=new Map();
     for(const row of [...manual,...external,...om])if(row.vessel_name)changes.set(row.vessel_name,{name:row.vessel_name});
     if(changes.size)await livePositions([...changes.values()]);
@@ -626,7 +610,7 @@ export default function TankPos(){
   useEffect(()=>{const refresh=()=>fetchPositions();window.addEventListener("position-subtags-seeded",refresh);return()=>window.removeEventListener("position-subtags-seeded",refresh);},[]);
 
   const displayVessels=useMemo(()=>vessels.map(v=>{const date=positionDateDisplay(v.date);const coating=normalisePositionCoating(v.coating);return date===v.date&&coating===v.coating?v:{...v,date,coating};}),[vessels]);
-  const props={externalPositionsFileDate,positionsReady,vessels:displayVessels,cargoes,cargoTotal,onUpdateV:updateV,onRenameV:renameV,onUpdateC:updateC,onAddVessels:addVessels,onAddCargoes:addCargoes,onAddV:addV,onAddC:addC,onDelV:delV,onDelC:delC,hasMore,onLoadMore:loadMoreCargoes,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB:loadVesselDB};
+  const props={externalPositionsFileDate,positionsReady,vessels:displayVessels,cargoes,cargoTotal,onCargoRows,onCargoTotal:setCargoTotal,onUpdateV:updateV,onRenameV:renameV,onUpdateC:updateC,onAddVessels:addVessels,onAddCargoes:addCargoes,onAddV:addV,onAddC:addC,onDelV:delV,onDelC:delC,hasMore,onLoadMore:loadMoreCargoes,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB:loadVesselDB};
   return <DesktopApp {...props}/>;
 }
 
