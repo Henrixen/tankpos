@@ -1,6 +1,3 @@
-
-
-
 import React,{useEffect,useRef,useState} from 'react';
 import mapboxgl from 'mapbox-gl';
 import 'mapbox-gl/dist/mapbox-gl.css';
@@ -316,14 +313,3 @@ export default function AISMap({selectedVessels=[],vessels=[],onAisVesselsChange
     </div>
   );
 }
-
-can u replace the green locaton button with green arrow circle like this attached
-
-
-
-also when hover over add ETA destinatino info and eta date/time
-
-
-
-also add datetime when hover over the dots
-
