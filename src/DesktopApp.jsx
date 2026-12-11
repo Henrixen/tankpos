@@ -2880,6 +2880,7 @@ const filtV=useMemo(()=>{
     const closeOnOutside=(e)=>{
       if(e.target.closest?.("[data-pos-vessel-panel]"))return;
       if(e.target.closest?.(".pos-table-wrap"))return;
+      if(e.target.closest?.("[data-ais-panel]"))return;
       setSel(null);
       setSelectedAISVessels([]);
     };
@@ -3588,7 +3589,7 @@ const filtV=useMemo(()=>{
               {/* RIGHT: AIS Map / Regional Snapshot / Positions Preview */}
               {positionsDivider(1)}
 {!mobile&&(
-  <div style={{display:positionsRightCollapsed?"none":undefined,width:`calc(${positionsVisibleWidths[2]}% - 12px)`,minWidth:0}}>
+  <div data-ais-panel="true" style={{display:positionsRightCollapsed?"none":undefined,width:`calc(${positionsVisibleWidths[2]}% - 12px)`,minWidth:0}}>
     <TabbedPanel tabs={["Map","Regional Snapshot","Positions Preview"]} active={aisPanelTab} onChange={setAisPanelTab} height={460}>
       {aisPanelTab==="Map" ? (
         !positionsRightCollapsed&&<Suspense fallback={null}><AISMap selectedVessels={selectedAISVessels} vessels={vessels} onAisVesselsChange={setAisVesselSet}/></Suspense>

@@ -19,18 +19,19 @@ export default function AISMap({selectedVessels=[],vessels=[],onAisVesselsChange
  const imo=String(target?.imoNo||target?.imo_no||target?.imo||vessel?.imoNo||vessel?.imo_no||vessel?.imo||vessel?._brokerSource?.imo_no||'').trim();
  const identity=/^\d{7}$/.test(imo)?'imo:'+imo:'';
  const [days,setDays]=useState(14),[revision,setRevision]=useState(0);
- const [result,setResult]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[mapError,setMapError]=useState(''),[ready,setReady]=useState(false);
+ const [result,setResult]=useState(null),[cacheHit,setCacheHit]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[mapError,setMapError]=useState(''),[ready,setReady]=useState(false);
  const host=useRef(null),mapRef=useRef(null),markerRef=useRef(null),force=useRef(false);
  const key=identity+'|'+days;
- const points=result?.key===key?result.points:[];
+ const points=result?.identity===identity?result.points:[];
+ const showingPrevious=result?.identity===identity&&result.key!==key;
  const last=points[points.length-1];
  useEffect(()=>{
   if(!identity){setBusy(false);setError('');return;}
   let alive=true;const controller=new AbortController();
   const bypass=force.current;force.current=false;
   const hit=cache.get(key);
-  if(!bypass&&hit&&Date.now()-hit.time<CACHE_MS){setResult({key,points:hit.points});setBusy(false);setError('');if(hit.points.length){onAisVesselsChange?.(prev=>new Set([...prev,name]));}return;}
-  setBusy(true);setError('');
+  if(!bypass&&hit&&Date.now()-hit.time<CACHE_MS){setCacheHit(true);setResult({key,identity,points:hit.points});setBusy(false);setError('');if(hit.points.length){onAisVesselsChange?.(prev=>new Set([...prev,name]));}return;}
+  setCacheHit(false);setBusy(true);setError('');
   const timer=setTimeout(async()=>{
    try{
     const cutoff=new Date(Date.now()-days*86400000).toISOString().slice(0,19);
@@ -39,7 +40,7 @@ export default function AISMap({selectedVessels=[],vessels=[],onAisVesselsChange
     if(error)throw error;if(!alive)return;
     const rows=(data||[]).filter(valid).reverse();
     cache.set(key,{time:Date.now(),points:rows});if(cache.size>100)cache.delete(cache.keys().next().value);
-    setResult({key,points:rows});
+    setResult({key,identity,points:rows});
     if(rows.length){onAisVesselsChange?.(prev=>new Set([...prev,name]));}
    }catch(e){if(alive)setError(e.message||'AIS request failed');}finally{if(alive)setBusy(false);}
   },250);
@@ -74,15 +75,15 @@ export default function AISMap({selectedVessels=[],vessels=[],onAisVesselsChange
   const latest=coords.at(-1);const popup=document.createElement('div');popup.style.color='#14243a';popup.textContent=name+' · '+String(last.datetime||'')+' UTC'+(last.destination?' · '+last.destination:'');
   markerRef.current=new mapboxgl.Marker({color:'#43e97b'}).setLngLat(latest).setPopup(new mapboxgl.Popup({offset:20}).setDOMContent(popup)).addTo(map);
   const lngs=coords.map(c=>c[0]);if(coords.length===1||Math.max(...lngs)-Math.min(...lngs)>180)map.easeTo({center:latest,zoom:6,duration:350});else{const bounds=new mapboxgl.LngLatBounds(coords[0],coords[0]);coords.forEach(c=>bounds.extend(c));map.fitBounds(bounds,{padding:45,maxZoom:8,duration:350});}
- },[ready,result,key,name]);
- return <div style={{height:'100%',minHeight:0,display:'flex',flexDirection:'column',background:C.bg2,color:C.tx,overflow:'hidden'}}>
+ },[ready,result,identity,name]);
+ return <div data-ais-panel="true" style={{height:'100%',minHeight:0,display:'flex',flexDirection:'column',background:C.bg2,color:C.tx,overflow:'hidden'}}>
   <div style={{display:'flex',alignItems:'center',gap:5,padding:'6px 8px',borderBottom:'1px solid '+C.bd,flexWrap:'wrap'}}>
    <b style={{fontSize:11,color:C.blue,marginRight:'auto'}}>{name||'AIS · select a vessel'}{identity?' · IMO '+imo:''}</b>
    {[1,3,7,14,30].map(d=><button key={d} style={{...btn,background:d===days?'#24517d':btn.background}} onClick={()=>setDays(d)}>{d}D</button>)}
    <button style={btn} disabled={!identity||busy} onClick={()=>{force.current=true;setRevision(v=>v+1)}} title="Refresh selected vessel only">↻</button>
   </div>
   <div style={{flex:1,minHeight:0,position:'relative'}}><div ref={host} style={{position:'absolute',inset:0}}/>
-   <div style={{position:'absolute',top:8,left:8,maxWidth:'75%',background:'#0b172aeb',borderRadius:4,padding:'5px 8px',fontSize:10,pointerEvents:'none',color:'#b6d4ef'}}>{mapError?'Map: '+mapError:!identity?(name?'No IMO number available for '+name:'Click a vessel in Positions to view its track'):error?'AIS: '+error:busy?'Loading selected vessel…':!last?'No AIS reports in selected period':`${points.length}${points.length===MAX_POINTS?'+':''} reports · latest ${String(last.datetime).replace('T',' ')} UTC`}</div>
+   <div style={{position:'absolute',top:8,left:8,maxWidth:'75%',background:'#0b172aeb',borderRadius:4,padding:'5px 8px',fontSize:10,pointerEvents:'none',color:'#b6d4ef'}}>{mapError?'Map: '+mapError:!identity?(name?'No IMO number available for '+name:'Click a vessel in Positions to view its track'):error?'AIS: '+error+(showingPrevious?' · showing previous track':''):busy?(showingPrevious?'Loading '+days+'D · previous track retained':'Loading selected vessel…'):!last?'No AIS reports in selected period':`${points.length}${points.length===MAX_POINTS?'+':''} reports${cacheHit?' · cached':''} · latest ${String(last.datetime).replace('T',' ')} UTC`}</div>
   </div>
   <div style={{fontSize:10,padding:'5px 8px',borderTop:'1px solid '+C.bd,color:C.dim}}>{last?`${last.destination||'Destination unknown'}${last.eta?' · ETA '+last.eta:''} · recorded points, not navigational route`:'On demand · no background AIS downloads'}</div>
  </div>;

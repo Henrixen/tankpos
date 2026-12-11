@@ -12,8 +12,16 @@ import DesktopApp from "./DesktopApp";
 import {useBrokerLiveData,getBrokerSession,brokerRpc,beginBrokerWrite,chooseBrokerConflict,applyWhenIdle} from "./BrokerWorkspace";
 import {mapBrokerPosition as mapPositionBase,applyBrokerOverride as applyOverrideBase} from "./brokerData";
 import {dedupePositions,positionEditor,selectPositionOverrides} from "./PositionHistory";
-const mapBrokerPosition=r=>({...mapPositionBase(r),entered_by:r.entered_by||null});
-const applyBrokerOverride=(v,o)=>{const merged=applyOverrideBase(v,o);const source=v._brokerSource||{};const baseTime=source.updated_at||v._brokerSourceUpdatedAt||v.updatedAt||"";const positionTime=o?.position_updated_at;return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:positionTime&&Date.parse(positionTime)>Date.parse(baseTime||"1970-01-01")?positionTime:baseTime,entered_by:o?.entered_by||v.entered_by||null};};
+// Attribution follows position changes, not persistent tags or specification edits.
+const mapBrokerPosition=r=>({...mapPositionBase(r),entered_by:String(r.source||"").toLowerCase()==="manual"?(r.entered_by||null):null});
+const applyBrokerOverride=(v,o)=>{
+  const merged=applyOverrideBase(v,o),source=v._brokerSource||{};
+  const baseTime=source.updated_at||v._brokerSourceUpdatedAt||source.file_date||v.fileDate||v.updatedAt||"";
+  const positionTime=o?.position_updated_at;
+  const manualIsLatest=!!positionTime&&Number.isFinite(Date.parse(positionTime))&&Date.parse(positionTime)>=(Date.parse(baseTime)||0);
+  const baseActor=String(source.source||v.source||"").toLowerCase()==="manual"?(source.entered_by||null):null;
+  return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:manualIsLatest?positionTime:baseTime,entered_by:manualIsLatest?(o?.entered_by||baseActor):baseActor};
+};
 // Identity is tab-local. Never trust parser metadata or shared localStorage.
 function requireCargoSession(){
   const session=getBrokerSession();
@@ -153,7 +161,7 @@ export default function TankPos(){
       const old = previous.get(String(incoming._positionName || incoming.vessel || "").trim().toUpperCase());
       return old ? {...incoming,
         coating: incoming.coating || old.coating || "",
-        entered_by: incoming.entered_by || old.entered_by || null
+        entered_by: incoming.entered_by || null
       } : incoming;
     }));
   });
@@ -198,8 +206,8 @@ export default function TankPos(){
     const cleanValue = field === "comment" ? String(value ?? "").trim() : value === "" || value === undefined ? null : (field === "coating" ? normalisePositionCoating(value) : value);
     setVessels(prev => {
       const next = prev.map(v => v.vessel !== name ? v : field.includes(".")
-        ? {...v, entered_by:actor||v.entered_by, ...(positionEdit?{updatedAt:now}:{}), [field.split(".")[0]]:{...(v[field.split(".")[0]]||{}),[field.split(".")[1]]:cleanValue}}
-        : {...v, entered_by:actor||v.entered_by, ...(positionEdit?{updatedAt:now}:{}), [field]:cleanValue, ...(field === "operator" ? {operatorManual:true} : {})});
+        ? {...v, entered_by:positionEdit?(actor||v.entered_by):v.entered_by, ...(positionEdit?{updatedAt:now}:{}), [field.split(".")[0]]:{...(v[field.split(".")[0]]||{}),[field.split(".")[1]]:cleanValue}}
+        : {...v, entered_by:positionEdit?(actor||v.entered_by):v.entered_by, ...(positionEdit?{updatedAt:now}:{}), [field]:cleanValue, ...(field === "operator" ? {operatorManual:true} : {})});
       saveV(next);
       return next;
     });
