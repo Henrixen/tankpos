@@ -12,29 +12,69 @@ import DesktopApp from "./DesktopApp";
 import {useBrokerLiveData,getBrokerSession,brokerRpc,beginBrokerWrite,chooseBrokerConflict,applyWhenIdle} from "./BrokerWorkspace";
 import {mapBrokerPosition as mapPositionBase,applyBrokerOverride as applyOverrideBase} from "./brokerData";
 import {dedupePositions,positionEditor,selectPositionOverrides} from "./PositionHistory";
+// A blank field in a position report does not mean the vessel lost its coating.
+const firstCoating=(...values)=>{
+  for(const v of values){
+    if(typeof v!=="string")continue;
+    const t=v.trim();
+    if(t&&!/^(?:null|undefined|n\/?a|—|-)$/i.test(t))return t;
+  }
+  return "";
+};
+const rowCoating=r=>firstCoating(
+  String(r?.source||"").toLowerCase()==="manual"?r?.coating:null,
+  r?.coating_type_2,r?.coating,r?.coated,r?.coating_type,
+  r?.spec?.coated,r?.spec?.coating
+);
+const positionName=v=>String(v?._positionName||v?.vessel_name||v?.vessel||"").trim().toUpperCase();
+const positionImo=v=>String(v?.imoNo||v?.imo_no||"").trim();
+function coatingIndex(rows){
+  const imo=new Map(),name=new Map();
+  for(const r of rows||[]){
+    if(!firstCoating(r?.coating,r?.spec?.coated,r?.spec?.coating,rowCoating(r)))continue;
+    const id=positionImo(r),n=positionName(r);
+    if(id)imo.set(id,r);
+    if(n)name.set(n,r);
+  }
+  return v=>imo.get(positionImo(v))||name.get(positionName(v));
+}
+function resolvePositionCoating(v,manual,previous,masterMap=window.vesselDB||{}){
+  const master=masterMap[positionName(v).toLowerCase()]||masterMap[String(v.vessel||"").trim().toLowerCase()];
+  const coating=firstCoating(v.coating,v.spec?.coated,rowCoating(v._brokerSource),
+    rowCoating(manual),manual?.spec?.coated,manual?.spec?.coating,
+    master?.coating_type_2,master?.coating,master?.coated,master?.coating_type,
+    // Do not resurrect a deliberately removed override from an older local row.
+    previous?._brokerOverrides?.coating?null:previous?.coating,
+    previous?._brokerOverrides?.coating?null:previous?.spec?.coated);
+  if(!coating)return v;
+  return {...v,coating,spec:{...(v.spec||{}),coated:coating}};
+}
 // Attribution follows position changes, not persistent tags or specification edits.
-const mapBrokerPosition=r=>({...mapPositionBase(r),entered_by:String(r.source||"").toLowerCase()==="manual"?(r.entered_by||null):null});
+const mapBrokerPosition=r=>{
+  const v=mapPositionBase(r),coating=rowCoating(r);
+  return {...v,coating,spec:{...(v.spec||{}),coated:coating||null},entered_by:String(r.source||"").toLowerCase()==="manual"?(r.entered_by||null):null};
+};
 const applyBrokerOverride=(v,o)=>{
-  const merged=applyOverrideBase(v,o),source=v._brokerSource||{};
+  const source=v._brokerSource||{};
   const baseTime=source.updated_at||v._brokerSourceUpdatedAt||source.file_date||v.fileDate||v.updatedAt||"";
   const positionTime=o?.position_updated_at;
-  const manualIsLatest=!!positionTime&&Number.isFinite(Date.parse(positionTime))&&Date.parse(positionTime)>=(Date.parse(baseTime)||0);
+  const validPositionTime=Number.isFinite(Date.parse(positionTime));
+  const validBaseTime=Number.isFinite(Date.parse(baseTime));
+  const stale=!!o&&validPositionTime&&validBaseTime&&Date.parse(positionTime)<Date.parse(baseTime);
+  const isExternal=String(source.source||v.source||"").toLowerCase()==="external";
+  const suppress=stale||(!!o&&isExternal&&validBaseTime&&!validPositionTime);
+  const original=suppress&&v._brokerSource?mapBrokerPosition(source):null;
+  const base=original?{...v,date:original.date,openPort:original.openPort,comment:original.comment}:v;
+  const visible=o?{...o,...(!firstCoating(o.coating)?{coating:undefined}:{}),...(suppress?{open_date:undefined,open_port:undefined,comment:undefined}:{})}:o;
+  const merged=applyOverrideBase(base,visible);
+  if(o)merged._brokerOverrides={...o};
+  const coating=firstCoating(merged.coating,v.coating,v.spec?.coated,rowCoating(source));
+  if(coating){merged.coating=coating;merged.spec={...(merged.spec||{}),coated:coating};}
+  const manualIsLatest=validPositionTime&&Date.parse(positionTime)>=(Date.parse(baseTime)||0);
   const baseActor=String(source.source||v.source||"").toLowerCase()==="manual"?(source.entered_by||null):null;
   return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:manualIsLatest?positionTime:baseTime,entered_by:manualIsLatest?(o?.entered_by||baseActor):baseActor};
 };
-// Same shared manual overrides, but do not let old position amendments mask an hourly IT report.
-const applyCopyOverride=(v,o)=>{
-  if(!o)return v;
-  const report=v._brokerSource?.file_date||v._brokerSourceUpdatedAt||v.fileDate;
-  const manualPosition=o.position_updated_at;
-  const stale=String(v.source||v._brokerSource?.source||"").toLowerCase()==="external"
-    && Number.isFinite(Date.parse(report))
-    && (!Number.isFinite(Date.parse(manualPosition))||Date.parse(manualPosition)<Date.parse(report));
-  const visible=stale?{...o,open_date:undefined,open_port:undefined,comment:undefined}:o;
-  // Always retain the actual DB override fields for the RPC's conflict checks.
-  const base=stale?{...v,date:mapBrokerPosition(v._brokerSource).date,openPort:mapBrokerPosition(v._brokerSource).openPort,comment:mapBrokerPosition(v._brokerSource).comment}:v;
-  return {...applyBrokerOverride(base,visible),_brokerOverrides:{...o}};
-};
+const applyCopyOverride=applyBrokerOverride;
 // Identity is tab-local. Never trust parser metadata or shared localStorage.
 function requireCargoSession(){
   const session=getBrokerSession();
@@ -73,7 +113,10 @@ export default function TankPos(){
   const [copyFileDate,setCopyFileDate]=useState(null);
   const [copyBusy,setCopyBusy]=useState(false);
   const [copyError,setCopyError]=useState("");
-  const copyLoadedAt=useRef(0),copyInFlight=useRef(null);
+  const copyLoadedAt=useRef(0),copyInFlight=useRef(null),copyGeneration=useRef(0);
+  const copyActiveRef=useRef(false),copyRefreshTimer=useRef(null);
+  const setCopyActive=useCallback(active=>{copyActiveRef.current=active;},[]);
+  const invalidateCopyPositions=useCallback(()=>{copyLoadedAt.current=0;copyGeneration.current++;},[]);
   const setCopyRows=useCallback(update=>{
     const next=typeof update==="function"?update(copyVesselsRef.current):update;
     copyVesselsRef.current=next;setCopyVessels(next);
@@ -111,12 +154,8 @@ export default function TankPos(){
     allRows.forEach(r => { if(r.vessel) map[r.vessel.toLowerCase().trim()] = r; });
     // Fill missing coating from vessel master without replacing manual values.
     // The vessel master can expose coating under several column names.
-    setVessels(prev => prev.map(v => {
-      if (String(v.coating || "").trim()) return v;
-      const master = map[String(v.vessel || "").toLowerCase().trim()];
-      const coating = master?.coating_type_2 || master?.coating || master?.coated || master?.coating_type || "";
-      return coating ? {...v, coating} : v;
-    }));
+    setVessels(prev=>prev.map(v=>resolvePositionCoating(v,null,null,map)));
+    setCopyRows(prev=>prev.map(v=>resolvePositionCoating(v,null,null,map)));
     setVesselDB(map);
     window.vesselDB = map;
     setVesselDBLoaded(true);
@@ -179,23 +218,24 @@ export default function TankPos(){
   }
   console.log("fetchPositions:",data.length,"rows");
   setVessels(prev => {
-    const previous = new Map(prev.map(v => [String(v._positionName || v.vessel || "").trim().toUpperCase(), v]));
-    return dedupePositions((data||[]).map(row => {
-      const incoming = mapBrokerPosition(row);
-      const old = previous.get(String(incoming._positionName || incoming.vessel || "").trim().toUpperCase());
-      return old ? {...incoming,
-        coating: incoming.coating || old.coating || "",
-        entered_by: incoming.entered_by || null
-      } : incoming;
+    const previous=coatingIndex(prev);
+    return dedupePositions((data||[]).map(row=>{
+      const incoming=mapBrokerPosition(row);
+      return resolvePositionCoating(incoming,null,previous(incoming));
     }));
   });
 
   // Restore vessel-specific manual overrides, including tags and coating.
   // The positions_latest feed does not necessarily carry these fields.
   try {
-    const {data: overrides, error: overrideError} = await supabase
-      .from("vessel_overrides")
-      .select("id,updated_at,position_updated_at,display_name,sub_tags,entered_by,imo_no,vessel_name,operator,note,coating,ice_class,fuel,loa,beam,cbm,dwt,built,last_cargo,tag,tags,open_date,open_port,comment");
+    const [{data:overrides,error:overrideError},{data:manualCoatings,error:manualError}]=await Promise.all([
+      supabase.from("vessel_overrides").select("id,updated_at,position_updated_at,display_name,sub_tags,entered_by,imo_no,vessel_name,operator,note,coating,ice_class,fuel,loa,beam,cbm,dwt,built,last_cargo,tag,tags,open_date,open_port,comment"),
+      supabase.from("positions").select("vessel_name,imo_no,coating,spec").limit(1000)
+    ]);
+    if(manualError)console.warn("Manual coating fallback:",manualError);
+    const manual=coatingIndex(manualCoatings);
+    // Use raw view fields first, then saved manual spec; avoid a master fallback masking a saved coating.
+    setVessels(prev=>prev.map(v=>resolvePositionCoating({...v,coating:rowCoating(v._brokerSource),spec:{...(v.spec||{}),coated:rowCoating(v._brokerSource)||null}},manual(v),v)));
     if (overrideError) console.warn("vessel_overrides load:", overrideError);
     if (overrides?.length) {
       const byImo = {}, byName = {};
@@ -215,53 +255,60 @@ export default function TankPos(){
   // Positions 2 is loaded only on demand. The external feed is never written to.
   // The IT feed currently lacks updated_at/last_update_spotship; file_date is authoritative.
   const loadCopyPositions=useCallback((force=false)=>{
-    if(copyInFlight.current)return copyInFlight.current;
+    if(copyInFlight.current){
+      const pending=copyInFlight.current;
+      return (force||!copyLoadedAt.current)?pending.then(()=>loadCopyPositions(force)):pending;
+    }
     if(!force&&Date.now()-copyLoadedAt.current<10*60*1000)return Promise.resolve();
+    const generation=copyGeneration.current;
     const load=async()=>{
       setCopyBusy(true);setCopyError("");
       try{
-        const readAll=async(table,orderField)=>{
+        const readAll=async(table,columns,orderField,tieField)=>{
           const rows=[];
           for(let start=0;;start+=500){
-            const {data,error}=await supabase.from(table).select("*")
-              .order(orderField,{ascending:false,nullsFirst:false}).order("id",{ascending:false}).range(start,start+499);
+            const {data,error}=await supabase.from(table).select(columns)
+              .order(orderField,{ascending:true,nullsFirst:false}).order(tieField,{ascending:true,nullsFirst:false}).range(start,start+499);
             if(error)throw error;
             rows.push(...(data||[]));
             if(!data||data.length<500)break;
           }
           return rows;
         };
-        const [external,manual,overrides]=await Promise.all([
-          readAll("positions_external_copy","file_date"),
-          readAll("positions","file_date"),
-          readAll("vessel_overrides","updated_at"),
+        const [combined,manual,overrides,latest]=await Promise.all([
+          readAll("positions_latest_copy","*","imo_no","vessel_name"),
+          readAll("positions","vessel_name,imo_no,coating,spec","vessel_name","id"),
+          readAll("vessel_overrides","*","updated_at","id"),
+          supabase.from("positions_external_copy").select("file_date").order("file_date",{ascending:false,nullsFirst:false}).limit(1),
         ]);
-        if(!external.length)throw new Error("No rows returned from positions_external_copy. Check table SELECT access / RLS.");
-        const ext=external.map(r=>({...r,source:"external",entered_by:null,
-          updated_at:r.file_date||r.updated_at||r.last_update_spotship||null,
-          vessel_name:r.vessel_name||r.vessel,operator:r.operator||r.commercial_operator,
-          port_name:r.port_name||r.open_port,details:r.details??r.comment,
-          build_year:r.build_year??r.built,overall_length:r.overall_length??r.loa}));
-        const manualRows=manual.map(r=>({...r,source:"manual",updated_at:r.updated_at||r.file_date||r.updated_at_manual}));
+        if(latest.error)throw latest.error;
+        if(!latest.data?.length)throw new Error("No rows returned from positions_external_copy. Check table SELECT access / RLS.");
         const byImo=new Map(),byName=new Map();
         selectPositionOverrides(overrides).forEach(o=>{
           if(o.imo_no!=null)byImo.set(String(o.imo_no),o);
           if(o.vessel_name)byName.set(String(o.vessel_name).trim().toUpperCase(),o);
         });
-        const next=dedupePositions([...ext,...manualRows].filter(r=>r.vessel_name).map(mapBrokerPosition)).map(v=>{
-          const master=window.vesselDB?.[String(v.vessel||"").toLowerCase().trim()];
-          const base={...v,coating:v.coating||master?.coating_type_2||master?.coating||master?.coated||master?.coating_type||""};
-          const o=(v.imoNo&&byImo.get(v.imoNo))||byName.get(String(v.vessel||"").trim().toUpperCase());
+        const manualCoating=coatingIndex(manual),previousCoating=coatingIndex(copyVesselsRef.current);
+        const next=dedupePositions(combined.filter(r=>r.vessel_name).map(mapBrokerPosition)).map(v=>{
+          const base=resolvePositionCoating(v,manualCoating(v),previousCoating(v));
+          const o=(v.imoNo&&byImo.get(v.imoNo))||byName.get(String(v._positionName||v.vessel||"").trim().toUpperCase());
           return applyCopyOverride(base,o);
         });
+        if(copyGeneration.current!==generation)return;
         setCopyRows(next);setCopyPositionsReady(true);
-        setCopyFileDate(ext.reduce((latest,r)=>(Date.parse(r.file_date)||0)>(Date.parse(latest)||0)?r.file_date:latest,null));
+        setCopyFileDate(latest.data[0]?.file_date||null);
         copyLoadedAt.current=Date.now();
       }catch(e){console.error("Positions 2 feed:",e);setCopyError(e?.message||String(e));}
       finally{setCopyBusy(false);copyInFlight.current=null;}
     };
     copyInFlight.current=load();return copyInFlight.current;
   },[setCopyRows]);
+  const scheduleCopyRefresh=useCallback(()=>{
+    if(!copyActiveRef.current)return;
+    clearTimeout(copyRefreshTimer.current);
+    copyRefreshTimer.current=setTimeout(()=>{if(copyActiveRef.current)loadCopyPositions(true);},800);
+  },[loadCopyPositions]);
+  useEffect(()=>()=>clearTimeout(copyRefreshTimer.current),[]);
   async function loadMoreCargoes(){
     // Retained only for the disabled legacy Cargoes tab.
     return;
@@ -341,7 +388,7 @@ export default function TankPos(){
           result=await brokerRpc("broker_position_patch",{p_token:currentSession.token,p_name:vessel._positionName||name,p_imo:vessel.imoNo||null,p_field:dbField,p_value:dbValue,p_expected:expected});
         }
         ownPositionAcks.current.set(key+":"+dbField,result.row?.[dbField]??null);
-        const savedRows=dedupePositions(targetRef.current.map(v=>v.vessel===name?(copy?applyCopyOverride:applyBrokerOverride)(v,result.row||{}):v));targetRef.current=savedRows;setTarget(savedRows);copyLoadedAt.current=0;
+        const savedRows=dedupePositions(targetRef.current.map(v=>v.vessel===name?(copy?applyCopyOverride:applyBrokerOverride)(v,result.row||{}):v));targetRef.current=savedRows;setTarget(savedRows);invalidateCopyPositions();
         window.dispatchEvent(new CustomEvent("position-saved",{detail:{name,imo:vessel.imoNo}}));
       }finally{endWrite();}
       console.info("Vessel amendment saved",name,field,dbValue);
@@ -424,8 +471,8 @@ export default function TankPos(){
       if(t.includes("zinc silicate")||t.includes("zinc sil")) return "Zinc Silicate";
       if(t.includes("marineline")||t.includes("marine line")) return "Marineline";
       if(t.includes("interline")) return "Interline";
-      if(t.includes("coated")) return "Coated";
       if(t.includes("uncoated")) return "Uncoated";
+      if(t.includes("coated")) return "Coated";
       return "";
     }
 
@@ -440,7 +487,7 @@ export default function TankPos(){
     const rows = parsed.map(v => {
       const base = enrichV(v, vdb);
       const master = vdb[String(v.vessel || "").toLowerCase().trim()];
-      const ev = {...base, coating: base.coating || master?.coating_type_2 || master?.coating || master?.coated || master?.coating_type || ""};
+      const ev = {...base, coating:firstCoating(v.coating,v.spec?.coated,v.spec?.coating,base.coating,master?.coating_type_2,master?.coating,master?.coated,master?.coating_type)};
       
       // Spec data is already in v.spec from ParsePanel OR look it up in vesselDB
       const vesselKey = ev.vessel?.toUpperCase();
@@ -460,6 +507,7 @@ export default function TankPos(){
       
       const previous = existingByName.get(String(ev.vessel||"").trim().toUpperCase());
       const keep = (next, old) => next === null || next === undefined || next === "" ? (old ?? null) : next;
+      const coating=firstCoating(v.coating,v.spec?.coated,v.spec?.coating,extractCoating(ev.comment||""),rowCoating(previous),ev.coating,dbVessel?.coating_type_2,dbVessel?.coating,dbVessel?.coated);
       return {
   ...(previous || {}),
   id: previous?.id || uuidv4(),
@@ -473,12 +521,12 @@ export default function TankPos(){
   overall_length: keep(ev.loa, previous?.overall_length),
   beam: keep(ev.beam, previous?.beam),
   cbm: keep(ev.cbm, previous?.cbm),
-  coating: keep(ev.coating || v.spec?.coated || dbVessel?.coating_type_2 || dbVessel?.coating || dbVessel?.coated || extractCoating(ev.comment||""), previous?.coating),
+  coating: coating||null,
   details: keep(ev.comment, previous?.details),
   file_date: nowIso,
   updated_at_manual: previous?.updated_at_manual || nowIso,
   updated_at: nowIso,
-  spec: {...(previous?.spec || {}), ...Object.fromEntries(Object.entries(spec).filter(([,val]) => val !== null && val !== undefined && val !== ""))},
+  spec: {...(previous?.spec || {}), ...Object.fromEntries(Object.entries(spec).filter(([,val]) => val !== null && val !== undefined && val !== "")), ...(coating?{coated:coating}:{})},
 };
     });
 
@@ -486,9 +534,10 @@ export default function TankPos(){
     if (!session?.token) throw new Error("Please log in again before importing positions.");
     const result = await brokerRpc("broker_position_import", {p_token:session.token,p_rows:rows});
     const saved = result.rows || [];
-    copyLoadedAt.current=0;
+    invalidateCopyPositions();
     const before = vesselsRef.current;
-    const next = mergeVessels(before, saved.map(row => ({...mapBrokerPosition(row), operatorManual:row.operatorManual, entered_by:row.entered_by})), vdb);
+    const parsedCoatings=coatingIndex(rows);
+    const next = mergeVessels(before, saved.map(row => ({...resolvePositionCoating(mapBrokerPosition(row),parsedCoatings(row),null,vdb), operatorManual:row.operatorManual, entered_by:row.entered_by})), vdb);
     const byName = new Map(saved.map(row=>[String(row.vessel_name).trim().toUpperCase(),row]));
     const final = next.map(v=>{const row=byName.get(String(v._positionName||v.vessel).trim().toUpperCase());return row?{...v,operator:row.operator,entered_by:row.entered_by,operatorManual:row.operatorManual}:v;});
     vesselsRef.current=final;
@@ -558,7 +607,7 @@ export default function TankPos(){
     };
     const {error}=await supabase.from("positions").upsert([row],{onConflict:"vessel_name"});
     if(error) console.error("Add vessel error:",error);
-    else copyLoadedAt.current=0;
+    else invalidateCopyPositions();
   },[vesselDB]);
   const addC=useCallback(async(c)=>{
     const {initials}=requireCargoSession();
@@ -583,7 +632,7 @@ export default function TankPos(){
     return saved;
   },[]);
   const delV = useCallback(async(name)=>{
-  copyLoadedAt.current=0;
+  invalidateCopyPositions();
   setVessels(prev=>{
     const next = name==="__ALL__" ? [] : prev.filter(v => v.vessel !== name);
     saveV(next);
@@ -633,7 +682,8 @@ export default function TankPos(){
     });
   }
   async function livePositions(identities){
-    copyLoadedAt.current=0;
+    invalidateCopyPositions();
+    scheduleCopyRefresh();
     const version=Symbol('position-refresh');
     const identityKeys=x=>[x.name&&'name:'+String(x.name).toUpperCase(),x.imo!=null&&'imo:'+String(x.imo)].filter(Boolean);
     const keys=identities.flatMap(identityKeys);keys.forEach(k=>positionRefreshVersion.current.set(k,version));
@@ -644,27 +694,35 @@ export default function TankPos(){
         const event=direct.find(x=>(x.imo!=null&&String(x.imo)===v.imoNo)||String(x.name).toUpperCase()===String(v._positionName||v.vessel).toUpperCase())?.overrideEvent;
         if(!event||!currentIdentity({name:v._positionName||v.vessel,imo:v.imoNo}))return v;
         const source=v._brokerSource?mapBrokerPosition(v._brokerSource):v;
-        return applyBrokerOverride({...source,coating:source.coating||(!v._brokerOverrides?.coating?v.coating:source.coating),flag:v.flag},event.eventType==='DELETE'?null:event.new);
+        const base=resolvePositionCoating({...source,flag:v.flag},null,v);
+        return applyBrokerOverride(base,event.eventType==='DELETE'?null:event.new);
       });vesselsRef.current=dedupePositions(next);setVessels(vesselsRef.current);
     });
     identities=identities.filter(x=>!direct.includes(x));if(!identities.length)return;
     const names=[...new Set(identities.filter(x=>x.imo==null||x.imo==='').map(x=>x.name).filter(Boolean))];
     const imos=[...new Set(identities.map(x=>x.imo!=null?String(x.imo):null).filter(Boolean))];
-    const base=[],overrides=[];
+    const base=[],overrides=[],manualCoatings=[];
     for(let offset=0;offset<Math.max(names.length,imos.length);offset+=50){
       for(const [column,values]of [['vessel_name',names.slice(offset,offset+50)],['imo_no',imos.slice(offset,offset+50)]]){
         if(!values.length)continue;
-        const [{data,error},{data:manual,error:manualError}]=await Promise.all([
+        const [{data,error},{data:manual,error:manualError},{data:coatings,error:coatingError}]=await Promise.all([
           supabase.from('positions_latest').select('*').in(column,values).limit(1000),
-          supabase.from('vessel_overrides').select('*').in(column,values).limit(1000)
+          supabase.from('vessel_overrides').select('*').in(column,values).limit(1000),
+          supabase.from('positions').select('vessel_name,imo_no,coating,spec').in(column,values).limit(1000)
         ]);
         if(error||manualError)throw new Error('Position refresh: '+(error||manualError).message);base.push(...(data||[]));overrides.push(...(manual||[]));
+        if(coatingError)console.warn("Live manual coating fallback:",coatingError);
+        else manualCoatings.push(...(coatings||[]));
       }
     }
     const key=v=>v.imoNo?'imo:'+v.imoNo:'name:'+String(v._positionName||v.vessel||'').toUpperCase();
     const byImo=new Map(),byName=new Map();
     selectPositionOverrides(overrides).forEach(o=>{if(o.imo_no!=null)byImo.set(String(o.imo_no),o);if(o.vessel_name)byName.set(String(o.vessel_name).toUpperCase(),o);});
-    const mapped=new Map(dedupePositions(base.map(mapBrokerPosition)).map(v=>{return [key(v),applyBrokerOverride(v,(v.imoNo&&byImo.get(v.imoNo))||byName.get(String(v._positionName||v.vessel).toUpperCase()))];}));
+    const manual=coatingIndex(manualCoatings),previous=coatingIndex(vesselsRef.current);
+    const mapped=new Map(dedupePositions(base.map(mapBrokerPosition)).map(v=>{
+      const enriched=resolvePositionCoating(v,manual(v),previous(v));
+      return [key(v),applyBrokerOverride(enriched,(v.imoNo&&byImo.get(v.imoNo))||byName.get(String(v._positionName||v.vessel).toUpperCase()))];
+    }));
     await applyWhenIdle(()=>{
       const matching=v=>identities.some(x=>(x.imo!=null&&String(x.imo)===v.imoNo)||(x.name&&String(x.name).toUpperCase()===String(v._positionName||v.vessel).toUpperCase()));
       const next=[];
@@ -704,7 +762,7 @@ export default function TankPos(){
   const copyDelV=useCallback(async name=>{await delV(name);await loadCopyPositions(true);},[delV,loadCopyPositions]);
   const displayCopyVessels=useMemo(()=>copyVessels.map(v=>({...v,date:positionDateDisplay(v.date),coating:normalisePositionCoating(v.coating)})),[copyVessels]);
   const displayVessels=useMemo(()=>vessels.map(v=>{const date=positionDateDisplay(v.date);const coating=normalisePositionCoating(v.coating);return date===v.date&&coating===v.coating?v:{...v,date,coating};}),[vessels]);
-  const props={externalPositionsFileDate,positionsReady,vessels:displayVessels,copyVessels:displayCopyVessels,copyPositionsReady,copyFileDate,copyBusy,copyError,onLoadCopyPositions:loadCopyPositions,onCopyUpdateV:copyUpdateV,onCopyRenameV:copyRenameV,onCopyAddVessels:copyAddVessels,onCopyAddV:copyAddV,onCopyDelV:copyDelV,cargoes,cargoTotal,onCargoRows,onCargoTotal:setCargoTotal,onUpdateV:updateV,onRenameV:renameV,onUpdateC:updateC,onAddVessels:addVessels,onAddCargoes:addCargoes,onAddV:addV,onAddC:addC,onDelV:delV,onDelC:delC,hasMore,onLoadMore:loadMoreCargoes,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB:loadVesselDB};
+  const props={externalPositionsFileDate,positionsReady,vessels:displayVessels,copyVessels:displayCopyVessels,copyPositionsReady,copyFileDate,copyBusy,copyError,onLoadCopyPositions:loadCopyPositions,onCopyActiveChange:setCopyActive,onCopyUpdateV:copyUpdateV,onCopyRenameV:copyRenameV,onCopyAddVessels:copyAddVessels,onCopyAddV:copyAddV,onCopyDelV:copyDelV,cargoes,cargoTotal,onCargoRows,onCargoTotal:setCargoTotal,onUpdateV:updateV,onRenameV:renameV,onUpdateC:updateC,onAddVessels:addVessels,onAddCargoes:addCargoes,onAddV:addV,onAddC:addC,onDelV:delV,onDelC:delC,hasMore,onLoadMore:loadMoreCargoes,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB:loadVesselDB};
   return <DesktopApp {...props}/>;
 }
 

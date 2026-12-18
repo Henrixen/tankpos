@@ -1450,7 +1450,7 @@ function OpenPortAreaMap({selected,onToggle,areas}){
  </div>;
 }
 
-function DesktopApp({positionsReady:primaryPositionsReady,vessels:primaryVessels,cargoes,cargoTotal,onCargoRows,onCargoTotal,onUpdateV:primaryUpdateV,onRenameV:primaryRenameV,onUpdateC,onAddVessels:primaryAddVessels,onAddCargoes,onAddV:primaryAddV,onAddC,onDelV:primaryDelV,onDelC,hasMore,onLoadMore,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB,externalPositionsFileDate:primaryFileDate,copyVessels=[],copyPositionsReady=false,copyFileDate,copyBusy,copyError,onLoadCopyPositions,onCopyUpdateV,onCopyRenameV,onCopyAddVessels,onCopyAddV,onCopyDelV,offlineIndicator,mobile:mobileProp,onToggleLayout,layoutOverride}){
+function DesktopApp({positionsReady:primaryPositionsReady,vessels:primaryVessels,cargoes,cargoTotal,onCargoRows,onCargoTotal,onUpdateV:primaryUpdateV,onRenameV:primaryRenameV,onUpdateC,onAddVessels:primaryAddVessels,onAddCargoes,onAddV:primaryAddV,onAddC,onDelV:primaryDelV,onDelC,hasMore,onLoadMore,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB,externalPositionsFileDate:primaryFileDate,copyVessels=[],copyPositionsReady=false,copyFileDate,copyBusy,copyError,onLoadCopyPositions,onCopyActiveChange,onCopyUpdateV,onCopyRenameV,onCopyAddVessels,onCopyAddV,onCopyDelV,offlineIndicator,mobile:mobileProp,onToggleLayout,layoutOverride}){
   const [maritimeAreas,setMaritimeAreas]=useState(readMaritimeRegions);
   useEffect(()=>{
     let alive=true;
@@ -1597,7 +1597,7 @@ function DesktopApp({positionsReady:primaryPositionsReady,vessels:primaryVessels
   const onAddVessels=copyActive?onCopyAddVessels:primaryAddVessels;
   const onAddV=copyActive?onCopyAddV:primaryAddV;
   const onDelV=copyActive?onCopyDelV:primaryDelV;
-  useEffect(()=>{if(unlocked&&copyActive)onLoadCopyPositions?.();},[unlocked,copyActive,onLoadCopyPositions]);
+  useEffect(()=>{const active=Boolean(unlocked&&copyActive);onCopyActiveChange?.(active);if(active)onLoadCopyPositions?.();return()=>onCopyActiveChange?.(false);},[unlocked,copyActive,onLoadCopyPositions,onCopyActiveChange]);
   // Legacy consumers needing the whole archive get an explicit, shared
   // in-memory snapshot, not the current paginated Cargoes results.
   const cargoHistory=useCargoHistorySnapshot();
