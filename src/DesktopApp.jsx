@@ -38,7 +38,6 @@ const ExportPanel    = React.lazy(()=>import("./PositionsHelpers").then(m=>({def
 const IntelVault     = React.lazy(()=>import("./IntelVault"));
 const IntelVaultStrip = React.lazy(()=>import("./IntelVault").then(m=>({default:m.IntelVaultStrip})));
 const AISMap = React.lazy(()=>import("./AISMap"));
-const PositionsCopyTab = React.lazy(()=>import("./PositionsCopyTab"));
 
 const MatrixTable    = React.lazy(()=>import("./components/ui/MatrixTable"));
 const VoyageMatrix   = React.lazy(()=>import("./VoyageMatrix"));
@@ -1451,7 +1450,7 @@ function OpenPortAreaMap({selected,onToggle,areas}){
  </div>;
 }
 
-function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onCargoRows,onCargoTotal,onUpdateV,onRenameV,onUpdateC,onAddVessels,onAddCargoes,onAddV,onAddC,onDelV,onDelC,hasMore,onLoadMore,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB,externalPositionsFileDate,offlineIndicator,mobile:mobileProp,onToggleLayout,layoutOverride}){
+function DesktopApp({positionsReady:primaryPositionsReady,vessels:primaryVessels,cargoes,cargoTotal,onCargoRows,onCargoTotal,onUpdateV:primaryUpdateV,onRenameV:primaryRenameV,onUpdateC,onAddVessels:primaryAddVessels,onAddCargoes,onAddV:primaryAddV,onAddC,onDelV:primaryDelV,onDelC,hasMore,onLoadMore,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB,externalPositionsFileDate:primaryFileDate,copyVessels=[],copyPositionsReady=false,copyFileDate,copyBusy,copyError,onLoadCopyPositions,onCopyUpdateV,onCopyRenameV,onCopyAddVessels,onCopyAddV,onCopyDelV,offlineIndicator,mobile:mobileProp,onToggleLayout,layoutOverride}){
   const [maritimeAreas,setMaritimeAreas]=useState(readMaritimeRegions);
   useEffect(()=>{
     let alive=true;
@@ -1587,6 +1586,18 @@ function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onCargoRows,onCar
   },[unlocked]);
   // ────────────────────────────────────────────────────────────────────────
   const [tab,setTab]=useState(()=>guestMode?"pos":"pos");
+  const copyActive=tab==="poscopy"&&(!guestMode||userTabs.includes("poscopy"));
+  const positionsActive=tab==="pos"||copyActive;
+  const vessels=copyActive?copyVessels:primaryVessels;
+  const positionsReady=copyActive?copyPositionsReady:primaryPositionsReady;
+  const externalPositionsFileDate=copyActive?copyFileDate:primaryFileDate;
+  const externalHistoryTable=copyActive?"positions_external_copy":"positions_external";
+  const onUpdateV=copyActive?onCopyUpdateV:primaryUpdateV;
+  const onRenameV=copyActive?onCopyRenameV:primaryRenameV;
+  const onAddVessels=copyActive?onCopyAddVessels:primaryAddVessels;
+  const onAddV=copyActive?onCopyAddV:primaryAddV;
+  const onDelV=copyActive?onCopyDelV:primaryDelV;
+  useEffect(()=>{if(unlocked&&copyActive)onLoadCopyPositions?.();},[unlocked,copyActive,onLoadCopyPositions]);
   // Legacy consumers needing the whole archive get an explicit, shared
   // in-memory snapshot, not the current paginated Cargoes results.
   const cargoHistory=useCargoHistorySnapshot();
@@ -1598,16 +1609,19 @@ function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onCargoRows,onCar
   useEffect(()=>{if(tab==="fix"||tab==="fleet")setVisitedHeavyTabs(prev=>prev.has(tab)?prev:new Set([...prev,tab]));},[tab]);
   const [dashboardFixingImport,setDashboardFixingImport]=useState(null);
   const handleImportFixingWindow=useCallback(payload=>{
+    setCopyReportSelection(null);
     setDashboardFixingImport({...payload,requestId:`${Date.now()}-${Math.random().toString(36).slice(2)}`});
     React.startTransition(()=>setTab("reports"));
   },[]);
   // CargoesMaster dispatches this event from the “To Report” action.
   // Keep the actual cargo records (not only their IDs) for ReportsTab import.
   const [reportCargoes,setReportCargoes]=useState([]);
+  const [copyReportSelection,setCopyReportSelection]=useState(null);
   useEffect(()=>{
     const receiveCargoes=e=>{
       const rows=Array.isArray(e.detail?.cargoes)?e.detail.cargoes:[];
       if(!rows.length)return;
+      setCopyReportSelection(null);
       setReportCargoes(rows);
       React.startTransition(()=>setTab("reports"));
     };
@@ -1748,9 +1762,9 @@ function DesktopApp({positionsReady,vessels,cargoes,cargoTotal,onCargoRows,onCar
   },[]);
   const navMeta=useMemo(()=>Object.fromEntries(NAV_ITEMS.map(([id,label,col,icon])=>[id,{label,col,icon}])),[]);
   const navIds=useMemo(()=>navConfig.order.filter(id=>id!=="tce"&&(!guestMode||userTabs.includes(id)||(id==="map"&&userTabs.includes("tce")))&&!navConfig.hidden.includes(id)),[navConfig,guestMode,userTabs]);
-  const navCount=id=>id==="pos"?vessels.length:id==="cargo"?(cargoTotal||cargoes.length):0;
+  const navCount=id=>id==="pos"?primaryVessels.length:id==="poscopy"?copyVessels.length:id==="cargo"?(cargoTotal||cargoes.length):0;
   const [freightHubTab,setFreightHubTab]=useState("tce");
-  const goNav=id=>React.startTransition(()=>{if(id==="tce")setFreightHubTab("tce");setTab(id==="tce"?"map":id);setBucketFilters(new Set());setMobileNavOpen(false)});
+  const goNav=id=>React.startTransition(()=>{setCopyReportSelection(null);if(id==="tce")setFreightHubTab("tce");setTab(id==="tce"?"map":id);setBucketFilters(new Set());setMobileNavOpen(false)});
  const [posFileDaysBack,setPosFileDaysBack]=useState(90);
 const [posPage,setPosPage]=useState(1);
 const POS_PAGE_SIZE=100;
@@ -1805,7 +1819,7 @@ const [vesselAgeFilter,setVesselAgeFilter]=useState("");
   const [bulkPosTagPos,setBulkPosTagPos]=useState({top:0,left:0});
   const bulkPosTagBtnRef=React.useRef(null);
   const [history,setHistory]=useState([]);
-  useEffect(()=>{loadHistory().then(setHistory);},[vessels]);
+  useEffect(()=>{loadHistory().then(setHistory);},[primaryVessels]);
   const [intelItems,setIntelItems]=useState([]);
   const [pendingDel,setPendingDel]=useState(null);
   const [showAddVessel,setShowAddVessel]=useState(false);
@@ -1907,7 +1921,7 @@ const [vesselAgeFilter,setVesselAgeFilter]=useState("");
   function toggleSavedFilter(){if(previewMode)setPreviewSaved(v=>!v);else{setShowSavedOnly(v=>!v);setPosPage(1);}}
   function clearSubTagFilter(){if(previewMode)setPreviewSubTags(new Set());else{setInterUKCActive(false);setPosSubTags(new Set());setPosPage(1);}}
 
-  const subTagSeed=useSeedPositionSubTags({vessels,ready:positionsReady&&unlocked,config:getInterUKCConfig()||defaultInterUKCConfig});
+  const subTagSeed=useSeedPositionSubTags({vessels:primaryVessels,ready:primaryPositionsReady&&unlocked,config:getInterUKCConfig()||defaultInterUKCConfig});
   const [restoreMsg,setRestoreMsg]=useState("");
   const restoreRef=useRef(null); // {type:'vessel'|'cargo'|'all', id, label}
   // Use mobile state from TankPos (reactive, with manual override) — must be before colWidths
@@ -1948,6 +1962,13 @@ const [vesselAgeFilter,setVesselAgeFilter]=useState("");
   const [selectedAISVessels,setSelectedAISVessels]=useState([]);
   const [matrixExpanded,setMatrixExpanded]=useState(false);
   const [aisVesselSet,setAisVesselSet]=useState(new Set());
+  const previousPositionSource=useRef(copyActive);
+  React.useLayoutEffect(()=>{
+    if(previousPositionSource.current===copyActive)return;
+    previousPositionSource.current=copyActive;
+    setSel(null);setSelVessels(new Set());setSelectedAISVessels([]);setAisVesselSet(new Set());
+    setContextMenu(null);setPendingDel(null);setShowAddVessel(false);setShowVesselPopout(false);setPopoutVessel(null);
+  },[copyActive]);
   
   // Dashboard / bunker-matrix theme styles
   const th2={
@@ -2647,7 +2668,7 @@ const filtV=useMemo(()=>{
   const previewCopyTimer=useRef(null);
   useEffect(()=>()=>clearTimeout(previewCopyTimer.current),[]);
   const previewColumns=[["operator","Operator"],["vessel","Vessel"],["dwt","DWT"],["built","Blt"],["date","Date"],["openPort","Port"],["comment","Comment"],["updatedAt","Updated"]];
-  useBrokerActivity(unlocked?(tab==="pos"?"positions":tab==="cargo"||tab==="cargo2"?"cargoes":""):"");
+  useBrokerActivity(unlocked?(positionsActive?"positions":tab==="cargo"||tab==="cargo2"?"cargoes":""):"");
   const positionsClearVisible=previewMode
     ? Boolean(previewTags.size||previewSubTags.size||previewSaved)
     : Boolean(filters.size||posTagFilter.size||posSubTags.size||coatingFilter.size||bucketFilters.size||superRegionFilter.size||segmentFilter.size||dwtFilter.size||builtFilter.size||openPortAreas.size||vesselAgeFilter||interUKCActive||showSavedOnly||search||opFilter||updFilter||dwtRange.min||dwtRange.max||builtRange.min||builtRange.max||loaRange.min||loaRange.max||beamRange.min||beamRange.max||openDateFilter.quick||openDateFilter.from||openDateFilter.to);
@@ -2896,7 +2917,7 @@ const filtV=useMemo(()=>{
   const [fixtureHistory,setFixtureHistory]=useState({name:null,rows:[],busy:false,error:""});
   const [fixtureRetry,setFixtureRetry]=useState(0);
   useEffect(()=>{
-    if(!unlocked||tab!=="pos"||!sel){setFixtureHistory({name:null,rows:[],busy:false,error:""});return;}
+    if(!unlocked||!positionsActive||!sel){setFixtureHistory({name:null,rows:[],busy:false,error:""});return;}
     const controller=new AbortController();let active=true;
     setFixtureHistory(prev=>({name:sel,rows:prev.name===sel?prev.rows:[],busy:true,error:""}));
     fetchAllCargoes({vesselExact:sel,sort:"added",dir:-1},{signal:controller.signal}).then(rows=>{
@@ -3331,9 +3352,8 @@ const filtV=useMemo(()=>{
       <TabErrorBoundary>
 
         {/* ── POSITIONS ── */}
-        {tab==="poscopy"&&(!guestMode||userTabs.includes("poscopy"))&&<Suspense fallback={<TabFallback/>}><PositionsCopyTab mobile={mobile}/></Suspense>}
-        {tab==="pos"&&(
-          <div data-broker-scope="positions" style={{display:"flex",flexDirection:"column",gap:10}}>
+        {positionsActive&&(
+          <div key={externalHistoryTable} data-broker-scope="positions" style={{display:"flex",flexDirection:"column",gap:10}}>
 
             <div style={{display:"flex",gap:8,flexWrap:"wrap",position:"relative",alignItems:"center"}}>
               <button onClick={()=>setPosOutsiderView(false)}
@@ -3356,6 +3376,8 @@ const filtV=useMemo(()=>{
                     color:positionFilterView===id?"#79c0ff":C.faint}}>{label}</button>)}
               </div>}
               <BrokerActivity scope="positions"/>
+              {copyActive&&(copyBusy||copyError||!copyPositionsReady)&&<span role="status" style={{fontSize:11,color:copyError?C.red:C.faint,marginLeft:"auto"}}>{copyError||"Loading IT positions…"}</span>}
+              {copyActive&&<button onClick={()=>onLoadCopyPositions?.(true)} disabled={copyBusy} title="Refresh positions_external_copy" style={{fontSize:10,padding:"3px 7px",border:"1px solid "+C.bd,borderRadius:4,background:C.bg2,color:C.blue,cursor:"pointer"}}>↻</button>}
             </div>
 
             {posOutsiderView ? (
@@ -3417,7 +3439,7 @@ const filtV=useMemo(()=>{
               .fixing-history-fill > div { height:100% !important; box-sizing:border-box; margin-bottom:0 !important; display:flex !important; flex-direction:column !important; }
               .fixing-history-fill > div > svg { flex:1 1 auto !important; height:auto !important; min-height:0 !important; width:100% !important; }
             `}</style>}
-            <Suspense fallback={null}><FixingWindowChart
+            <Suspense fallback={null}><FixingWindowChart externalTable={externalHistoryTable}
               vessels={filtV}
               filterActive={filtV.length !== vessels.length}
               tagFilter={cTagFilter||null}
@@ -3426,7 +3448,7 @@ const filtV=useMemo(()=>{
           </div>
         </>
       ) : (
-        <Suspense fallback={null}><OpeningBreakdown
+        <Suspense fallback={null}><OpeningBreakdown externalTable={externalHistoryTable}
           vessels={vessels14d}
           filteredVessels={filtV}
           bucketFilters={bucketFilters}
@@ -3685,14 +3707,14 @@ const filtV=useMemo(()=>{
                               opacity: 1 !important;
                             }
                           `}</style>
-                          <Suspense fallback={null}><FixingWindowChart
+                          <Suspense fallback={null}><FixingWindowChart externalTable={externalHistoryTable}
                             vessels={filtV}
                             filterActive={filtV.length !== vessels.length}
                             tagFilter={cTagFilter||null}
                           /></Suspense>
                         </>
                       ) : (
-                        <Suspense fallback={null}><OpeningBreakdown
+                        <Suspense fallback={null}><OpeningBreakdown externalTable={externalHistoryTable}
                           vessels={vessels14d.filter(v=>vesselsTodayUpdated.has(v.vessel))}
                           filteredVessels={filtV.filter(v=>vesselsTodayUpdated.has(v.vessel))}
                           bucketFilters={bucketFilters}
@@ -3840,12 +3862,12 @@ const filtV=useMemo(()=>{
                     </button>
                   )}
                   {selVessels.size>0&&(
-                    <button onClick={()=>React.startTransition(()=>setTab("reports"))} style={{fontSize:11,fontWeight:600,padding:"3px 10px",borderRadius:4,border:"1px solid #6366f1",background:"rgba(99,102,241,.12)",color:"#6366f1",cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}>
+                    <button onClick={()=>React.startTransition(()=>{setCopyReportSelection(copyActive?{selected:filtV.filter(v=>selVessels.has(v.vessel)),all:vessels}:null);setTab("reports");})} style={{fontSize:11,fontWeight:600,padding:"3px 10px",borderRadius:4,border:"1px solid #6366f1",background:"rgba(99,102,241,.12)",color:"#6366f1",cursor:"pointer",fontFamily:"inherit",whiteSpace:"nowrap"}}>
                       📋 To Report ({selVessels.size})
                     </button>
                   )}
                   {outsiderSyncStatus&&<span style={{fontSize:11,color:outsiderSyncStatus.startsWith("✓")?"#43e97b":C.faint,whiteSpace:"nowrap"}}>{outsiderSyncStatus}</span>}
-                  <span title="Latest file_date in positions_external (Supabase), displayed in Oslo time" style={{fontSize:10,color:"#83a9d2",whiteSpace:"nowrap"}}>External file: <span style={{color:externalPositionsFileDate?"#7dd3fc":C.faint,fontWeight:700}}>{externalPositionsFileDate?new Date(externalPositionsFileDate).toLocaleString("en-GB",{timeZone:"Europe/Oslo",day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:false}):"—"}</span></span>
+                  <span title={`Latest file_date in ${externalHistoryTable} (Supabase), displayed in Oslo time`} style={{fontSize:10,color:"#83a9d2",whiteSpace:"nowrap"}}>External file: <span style={{color:externalPositionsFileDate?"#7dd3fc":C.faint,fontWeight:700}}>{externalPositionsFileDate?new Date(externalPositionsFileDate).toLocaleString("en-GB",{timeZone:"Europe/Oslo",day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:false}):"—"}</span></span>
                   <span style={{color:C.faint}}>Total <span style={{color:C.tx,fontWeight:700}}>{vessels.length}</span></span>
                   <span style={{color:C.faint}}>Showing <span style={{color:C.blue,fontWeight:700}}>{displayPosRows.length}</span></span>
                   <span style={{color:C.faint}}>Selected <span style={{color:"#4fc3f7",fontWeight:700}}>{selVessels.size}</span></span>
@@ -4304,7 +4326,7 @@ const filtV=useMemo(()=>{
         )}
         {(tab==="fix"||visitedHeavyTabs.has("fix"))&&(
         <div style={{overflowX:"auto",WebkitOverflowScrolling:"touch",display: tab==="fix" ? "block" : "none"}}>
-          <Suspense fallback={<TabFallback/>}><FixingTab vessels={vessels}/></Suspense>
+          <Suspense fallback={<TabFallback/>}><FixingTab vessels={primaryVessels}/></Suspense>
         </div>
         )}
 
@@ -4362,7 +4384,7 @@ const filtV=useMemo(()=>{
             <Suspense fallback={<TabFallback/>}><SettingsTab/></Suspense>
           </div>
         )}
-        {tab==="reports"&&<div style={{margin:"-12px -20px",height:"calc(100vh - 48px)",overflow:"hidden",display:"flex"}}><Suspense fallback={<TabFallback/>}><ReportsTab selectedVessels={filtV.filter(v=>selVessels.has(v.vessel))} allVessels={vessels} selectedCargoes={reportCargoes} dashboardFixingImport={dashboardFixingImport} onDashboardFixingImportHandled={()=>setDashboardFixingImport(null)}/></Suspense></div>}
+        {tab==="reports"&&<div style={{margin:"-12px -20px",height:"calc(100vh - 48px)",overflow:"hidden",display:"flex"}}><Suspense fallback={<TabFallback/>}><ReportsTab selectedVessels={copyReportSelection?.selected||filtV.filter(v=>selVessels.has(v.vessel))} allVessels={copyReportSelection?.all||vessels} selectedCargoes={reportCargoes} dashboardFixingImport={dashboardFixingImport} onDashboardFixingImportHandled={()=>setDashboardFixingImport(null)}/></Suspense></div>}
         {(tab==="map"||tab==="tce")&&<Suspense fallback={<TabFallback/>}><FreightsTCEHub active={tab==="tce"?"tce":freightHubTab} onActive={setFreightHubTab} allowed={!guestMode?["tce","freights","map","assessment"]:[...(userTabs.some(x=>x.startsWith("freight:"))?["tce","freights","map","assessment"].filter(x=>userTabs.includes("freight:"+x)):[...(userTabs.includes("tce")?["tce"]:[]),...(userTabs.includes("map")?["freights","map","assessment"]:[])])]}/></Suspense>}
       </TabErrorBoundary>
       </div>

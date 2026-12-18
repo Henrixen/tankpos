@@ -22,6 +22,19 @@ const applyBrokerOverride=(v,o)=>{
   const baseActor=String(source.source||v.source||"").toLowerCase()==="manual"?(source.entered_by||null):null;
   return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:manualIsLatest?positionTime:baseTime,entered_by:manualIsLatest?(o?.entered_by||baseActor):baseActor};
 };
+// Same shared manual overrides, but do not let old position amendments mask an hourly IT report.
+const applyCopyOverride=(v,o)=>{
+  if(!o)return v;
+  const report=v._brokerSource?.file_date||v._brokerSourceUpdatedAt||v.fileDate;
+  const manualPosition=o.position_updated_at;
+  const stale=String(v.source||v._brokerSource?.source||"").toLowerCase()==="external"
+    && Number.isFinite(Date.parse(report))
+    && (!Number.isFinite(Date.parse(manualPosition))||Date.parse(manualPosition)<Date.parse(report));
+  const visible=stale?{...o,open_date:undefined,open_port:undefined,comment:undefined}:o;
+  // Always retain the actual DB override fields for the RPC's conflict checks.
+  const base=stale?{...v,date:mapBrokerPosition(v._brokerSource).date,openPort:mapBrokerPosition(v._brokerSource).openPort,comment:mapBrokerPosition(v._brokerSource).comment}:v;
+  return {...applyBrokerOverride(base,visible),_brokerOverrides:{...o}};
+};
 // Identity is tab-local. Never trust parser metadata or shared localStorage.
 function requireCargoSession(){
   const session=getBrokerSession();
@@ -54,6 +67,17 @@ export default function TankPos(){
   const [vesselDBLoading, setVesselDBLoading] = useState(false);
   const [vessels,setVessels]=useState([]);
   const [positionsReady,setPositionsReady]=useState(false);
+  const [copyVessels,setCopyVessels]=useState([]);
+  const copyVesselsRef=useRef([]);
+  const [copyPositionsReady,setCopyPositionsReady]=useState(false);
+  const [copyFileDate,setCopyFileDate]=useState(null);
+  const [copyBusy,setCopyBusy]=useState(false);
+  const [copyError,setCopyError]=useState("");
+  const copyLoadedAt=useRef(0),copyInFlight=useRef(null);
+  const setCopyRows=useCallback(update=>{
+    const next=typeof update==="function"?update(copyVesselsRef.current):update;
+    copyVesselsRef.current=next;setCopyVessels(next);
+  },[]);
   const [cargoes,setCargoes]=useState([]);
   const [cargoTotal,setCargoTotal]=useState(0);
   const hasMore=false; // Legacy hidden Cargoes tab; active tab owns server pagination.
@@ -188,27 +212,79 @@ export default function TankPos(){
   } catch(e) { console.error("vessel_overrides load:",e); }
   setPositionsReady(true);
 }
+  // Positions 2 is loaded only on demand. The external feed is never written to.
+  // The IT feed currently lacks updated_at/last_update_spotship; file_date is authoritative.
+  const loadCopyPositions=useCallback((force=false)=>{
+    if(copyInFlight.current)return copyInFlight.current;
+    if(!force&&Date.now()-copyLoadedAt.current<10*60*1000)return Promise.resolve();
+    const load=async()=>{
+      setCopyBusy(true);setCopyError("");
+      try{
+        const readAll=async(table,orderField)=>{
+          const rows=[];
+          for(let start=0;;start+=500){
+            const {data,error}=await supabase.from(table).select("*")
+              .order(orderField,{ascending:false,nullsFirst:false}).order("id",{ascending:false}).range(start,start+499);
+            if(error)throw error;
+            rows.push(...(data||[]));
+            if(!data||data.length<500)break;
+          }
+          return rows;
+        };
+        const [external,manual,overrides]=await Promise.all([
+          readAll("positions_external_copy","file_date"),
+          readAll("positions","file_date"),
+          readAll("vessel_overrides","updated_at"),
+        ]);
+        if(!external.length)throw new Error("No rows returned from positions_external_copy. Check table SELECT access / RLS.");
+        const ext=external.map(r=>({...r,source:"external",entered_by:null,
+          updated_at:r.file_date||r.updated_at||r.last_update_spotship||null,
+          vessel_name:r.vessel_name||r.vessel,operator:r.operator||r.commercial_operator,
+          port_name:r.port_name||r.open_port,details:r.details??r.comment,
+          build_year:r.build_year??r.built,overall_length:r.overall_length??r.loa}));
+        const manualRows=manual.map(r=>({...r,source:"manual",updated_at:r.updated_at||r.file_date||r.updated_at_manual}));
+        const byImo=new Map(),byName=new Map();
+        selectPositionOverrides(overrides).forEach(o=>{
+          if(o.imo_no!=null)byImo.set(String(o.imo_no),o);
+          if(o.vessel_name)byName.set(String(o.vessel_name).trim().toUpperCase(),o);
+        });
+        const next=dedupePositions([...ext,...manualRows].filter(r=>r.vessel_name).map(mapBrokerPosition)).map(v=>{
+          const master=window.vesselDB?.[String(v.vessel||"").toLowerCase().trim()];
+          const base={...v,coating:v.coating||master?.coating_type_2||master?.coating||master?.coated||master?.coating_type||""};
+          const o=(v.imoNo&&byImo.get(v.imoNo))||byName.get(String(v.vessel||"").trim().toUpperCase());
+          return applyCopyOverride(base,o);
+        });
+        setCopyRows(next);setCopyPositionsReady(true);
+        setCopyFileDate(ext.reduce((latest,r)=>(Date.parse(r.file_date)||0)>(Date.parse(latest)||0)?r.file_date:latest,null));
+        copyLoadedAt.current=Date.now();
+      }catch(e){console.error("Positions 2 feed:",e);setCopyError(e?.message||String(e));}
+      finally{setCopyBusy(false);copyInFlight.current=null;}
+    };
+    copyInFlight.current=load();return copyInFlight.current;
+  },[setCopyRows]);
   async function loadMoreCargoes(){
     // Retained only for the disabled legacy Cargoes tab.
     return;
   }
 
-  const renameV=useCallback(async(oldName,newName)=>{const next=String(newName||"").trim().toUpperCase();if(next&&next!==oldName)await updateV(oldName,"displayName",next);},[]);
+  const renameV=useCallback(async(oldName,newName,copy=false)=>{const next=String(newName||"").trim().toUpperCase();if(next&&next!==oldName)await updateV(oldName,"displayName",next,copy);},[]);
 
   // Persist ALL manual vessel edits independently of the external positions feed.
   // Serialize edits per vessel so rapid field changes cannot create duplicate rows.
-  const updateV = useCallback(async (name, field, value) => {
-    const vessel = vesselsRef.current.find(v => v.vessel === name);
+  const updateV = useCallback(async (name, field, value, copy=false) => {
+    const targetRef=copy?copyVesselsRef:vesselsRef;
+    const setTarget=copy?setCopyRows:setVessels;
+    const vessel = targetRef.current.find(v => v.vessel === name);
     if (!vessel) { alert(`Cannot save ${name}: vessel not found`); return; }
     const actor=positionEditor(getBrokerSession()?.user?.initials);
     const now = new Date().toISOString();
     const positionEdit=["date","openPort","comment"].includes(field);
     const cleanValue = field === "comment" ? String(value ?? "").trim() : value === "" || value === undefined ? null : (field === "coating" ? normalisePositionCoating(value) : value);
-    setVessels(prev => {
+    setTarget(prev => {
       const next = prev.map(v => v.vessel !== name ? v : field.includes(".")
         ? {...v, entered_by:positionEdit?(actor||v.entered_by):v.entered_by, ...(positionEdit?{updatedAt:now}:{}), [field.split(".")[0]]:{...(v[field.split(".")[0]]||{}),[field.split(".")[1]]:cleanValue}}
         : {...v, entered_by:positionEdit?(actor||v.entered_by):v.entered_by, ...(positionEdit?{updatedAt:now}:{}), [field]:cleanValue, ...(field === "operator" ? {operatorManual:true} : {})});
-      saveV(next);
+      if(!copy)saveV(next);
       return next;
     });
 
@@ -254,9 +330,9 @@ export default function TankPos(){
           if(!overwrite){
             ownPositionAcks.current.set(key+":"+dbField,result.current??null);
             const source=mapBrokerPosition(vessel._brokerSource||{});
-            setVessels(prev=>prev.map(v=>{
+            setTarget(prev=>prev.map(v=>{
               if(v.vessel!==name)return v;
-              const restored=applyBrokerOverride({...v,...(field.includes('.')?{spec:{...v.spec,[field.split('.')[1]]:source.spec?.[field.split('.')[1]]}}:{[field]:source[field]})},result.row||{});
+              const restored=(copy?applyCopyOverride:applyBrokerOverride)({...v,...(field.includes('.')?{spec:{...v.spec,[field.split('.')[1]]:source.spec?.[field.split('.')[1]]}}:{[field]:source[field]})},result.row||{});
               return restored;
             }));
             return;
@@ -265,7 +341,7 @@ export default function TankPos(){
           result=await brokerRpc("broker_position_patch",{p_token:currentSession.token,p_name:vessel._positionName||name,p_imo:vessel.imoNo||null,p_field:dbField,p_value:dbValue,p_expected:expected});
         }
         ownPositionAcks.current.set(key+":"+dbField,result.row?.[dbField]??null);
-        const savedRows=dedupePositions(vesselsRef.current.map(v=>v.vessel===name?applyBrokerOverride(v,result.row||{}):v));vesselsRef.current=savedRows;setVessels(savedRows);
+        const savedRows=dedupePositions(targetRef.current.map(v=>v.vessel===name?(copy?applyCopyOverride:applyBrokerOverride)(v,result.row||{}):v));targetRef.current=savedRows;setTarget(savedRows);copyLoadedAt.current=0;
         window.dispatchEvent(new CustomEvent("position-saved",{detail:{name,imo:vessel.imoNo}}));
       }finally{endWrite();}
       console.info("Vessel amendment saved",name,field,dbValue);
@@ -410,6 +486,7 @@ export default function TankPos(){
     if (!session?.token) throw new Error("Please log in again before importing positions.");
     const result = await brokerRpc("broker_position_import", {p_token:session.token,p_rows:rows});
     const saved = result.rows || [];
+    copyLoadedAt.current=0;
     const before = vesselsRef.current;
     const next = mergeVessels(before, saved.map(row => ({...mapBrokerPosition(row), operatorManual:row.operatorManual, entered_by:row.entered_by})), vdb);
     const byName = new Map(saved.map(row=>[String(row.vessel_name).trim().toUpperCase(),row]));
@@ -481,6 +558,7 @@ export default function TankPos(){
     };
     const {error}=await supabase.from("positions").upsert([row],{onConflict:"vessel_name"});
     if(error) console.error("Add vessel error:",error);
+    else copyLoadedAt.current=0;
   },[vesselDB]);
   const addC=useCallback(async(c)=>{
     const {initials}=requireCargoSession();
@@ -505,6 +583,7 @@ export default function TankPos(){
     return saved;
   },[]);
   const delV = useCallback(async(name)=>{
+  copyLoadedAt.current=0;
   setVessels(prev=>{
     const next = name==="__ALL__" ? [] : prev.filter(v => v.vessel !== name);
     saveV(next);
@@ -554,6 +633,7 @@ export default function TankPos(){
     });
   }
   async function livePositions(identities){
+    copyLoadedAt.current=0;
     const version=Symbol('position-refresh');
     const identityKeys=x=>[x.name&&'name:'+String(x.name).toUpperCase(),x.imo!=null&&'imo:'+String(x.imo)].filter(Boolean);
     const keys=identities.flatMap(identityKeys);keys.forEach(k=>positionRefreshVersion.current.set(k,version));
@@ -617,8 +697,14 @@ export default function TankPos(){
 
   useEffect(()=>{const refresh=()=>fetchPositions();window.addEventListener("position-subtags-seeded",refresh);return()=>window.removeEventListener("position-subtags-seeded",refresh);},[]);
 
+  const copyUpdateV=useCallback((name,field,value)=>updateV(name,field,value,true),[updateV]);
+  const copyRenameV=useCallback((oldName,newName)=>renameV(oldName,newName,true),[renameV]);
+  const copyAddVessels=useCallback(async parsed=>{const r=await addVessels(parsed);await loadCopyPositions(true);return {...r,total:copyVesselsRef.current.length};},[addVessels,loadCopyPositions]);
+  const copyAddV=useCallback(async v=>{await addV(v);await loadCopyPositions(true);},[addV,loadCopyPositions]);
+  const copyDelV=useCallback(async name=>{await delV(name);await loadCopyPositions(true);},[delV,loadCopyPositions]);
+  const displayCopyVessels=useMemo(()=>copyVessels.map(v=>({...v,date:positionDateDisplay(v.date),coating:normalisePositionCoating(v.coating)})),[copyVessels]);
   const displayVessels=useMemo(()=>vessels.map(v=>{const date=positionDateDisplay(v.date);const coating=normalisePositionCoating(v.coating);return date===v.date&&coating===v.coating?v:{...v,date,coating};}),[vessels]);
-  const props={externalPositionsFileDate,positionsReady,vessels:displayVessels,cargoes,cargoTotal,onCargoRows,onCargoTotal:setCargoTotal,onUpdateV:updateV,onRenameV:renameV,onUpdateC:updateC,onAddVessels:addVessels,onAddCargoes:addCargoes,onAddV:addV,onAddC:addC,onDelV:delV,onDelC:delC,hasMore,onLoadMore:loadMoreCargoes,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB:loadVesselDB};
+  const props={externalPositionsFileDate,positionsReady,vessels:displayVessels,copyVessels:displayCopyVessels,copyPositionsReady,copyFileDate,copyBusy,copyError,onLoadCopyPositions:loadCopyPositions,onCopyUpdateV:copyUpdateV,onCopyRenameV:copyRenameV,onCopyAddVessels:copyAddVessels,onCopyAddV:copyAddV,onCopyDelV:copyDelV,cargoes,cargoTotal,onCargoRows,onCargoTotal:setCargoTotal,onUpdateV:updateV,onRenameV:renameV,onUpdateC:updateC,onAddVessels:addVessels,onAddCargoes:addCargoes,onAddV:addV,onAddC:addC,onDelV:delV,onDelC:delC,hasMore,onLoadMore:loadMoreCargoes,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB:loadVesselDB};
   return <DesktopApp {...props}/>;
 }
 

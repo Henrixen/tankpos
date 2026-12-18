@@ -4,7 +4,7 @@ import { C, OP_COLORS } from "./constants";
 import { daysBetween, isOpenPPT, normaliseQty } from "./utils";
 import { supabase } from "./supabaseclient";
 
-function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), onBucketFilter}){
+function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), onBucketFilter,externalTable="positions_external"}){
   // Four forward-opening bars. Each bar is the current 7-report average;
   // the small arrow marks the equivalent 7-report average around 30 days ago.
   const [historyRows,setHistoryRows]=React.useState([]);
@@ -25,12 +25,12 @@ function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), on
       const PAGE=1000;
       let all=[],from=0,done=false;
       while(!done&&alive){
-        const {data,error}=await supabase.from("positions_external")
-          .select("vessel_name,dwt,open_date,last_update_spotship")
-          .gte("last_update_spotship",since.toISOString())
+        const {data,error}=await supabase.from(externalTable)
+          .select("vessel_name,dwt,open_date,"+(externalTable==="positions_external_copy"?"last_update_spotship:file_date":"last_update_spotship"))
+          .gte(externalTable==="positions_external_copy"?"file_date":"last_update_spotship",since.toISOString())
           .not("open_date","is",null)
-          .not("last_update_spotship","is",null)
-          .order("last_update_spotship",{ascending:false})
+          .not(externalTable==="positions_external_copy"?"file_date":"last_update_spotship","is",null)
+          .order(externalTable==="positions_external_copy"?"file_date":"last_update_spotship",{ascending:false})
           .range(from,from+PAGE-1);
         if(error){if(alive){setHistoryError(error.message||"History unavailable");setLoadingHistory(false);}return;}
         all=all.concat(data||[]);
@@ -40,7 +40,7 @@ function OpeningBreakdown({vessels, filteredVessels, bucketFilters=new Set(), on
       if(alive){setHistoryRows(all);setLoadingHistory(false);}
     })();
     return()=>{alive=false;};
-  },[historyRequested]);
+  },[historyRequested,externalTable]);
 
   const bucketDefs=[
     {label:"Open today/tomorrow",sublabel:"PPT",col:"#2ecc71",test:d=>d<=1},
@@ -490,8 +490,8 @@ function mean(arr) {
 // Keyed by lookback so switching Cargoes <-> Positions does not refetch Supabase.
 const FW_HISTORY_CACHE = new Map();
 
-function FixingWindowChart({ vessels = [], tagFilter, filterActive = false, fillHeight = false }) {
-  const initialCachedRows = FW_HISTORY_CACHE.get(14);
+function FixingWindowChart({ vessels = [], tagFilter, filterActive = false, fillHeight = false, externalTable="positions_external" }) {
+  const initialCachedRows = FW_HISTORY_CACHE.get(externalTable+":"+14);
   const [rows, setRows] = React.useState(() => initialCachedRows || []);
   const [loading, setLoading] = React.useState(() => !initialCachedRows);
   const [activeSeg, setActiveSeg] = React.useState(new Set(FW_SEGMENTS.map(s => s.key)));
@@ -543,7 +543,7 @@ function FixingWindowChart({ vessels = [], tagFilter, filterActive = false, fill
   useEffect(() => {
     let alive = true;
 
-    const cached = FW_HISTORY_CACHE.get(lookback);
+    const cached = FW_HISTORY_CACHE.get(externalTable+":"+lookback);
     if (cached) {
       setRows(cached);
       setLoading(false);
@@ -560,13 +560,13 @@ function FixingWindowChart({ vessels = [], tagFilter, filterActive = false, fill
       let all = [], from = 0, done = false;
       while (!done && alive) {
         const { data, error } = await supabase
-          .from("positions_external")
-          .select("vessel_name,operator,dwt,open_date,last_update_spotship,segment,tag")
-          .gte("last_update_spotship", since.toISOString())
+          .from(externalTable)
+          .select("vessel_name,operator,dwt,open_date,segment,tag,"+(externalTable==="positions_external_copy"?"last_update_spotship:file_date":"last_update_spotship"))
+          .gte(externalTable==="positions_external_copy"?"file_date":"last_update_spotship", since.toISOString())
           .not("open_date", "is", null)
           .not("dwt", "is", null)
-          .not("last_update_spotship", "is", null)
-          .order("last_update_spotship", { ascending: false })
+          .not(externalTable==="positions_external_copy"?"file_date":"last_update_spotship", "is", null)
+          .order(externalTable==="positions_external_copy"?"file_date":"last_update_spotship", { ascending: false })
           .range(from, from + PAGE - 1);
         if (error) {
           console.error("FixingWindowChart fetch error:", error);
@@ -579,13 +579,13 @@ function FixingWindowChart({ vessels = [], tagFilter, filterActive = false, fill
         if (from > 80000) done = true; // safety cap
       }
       if (!alive) return;
-      FW_HISTORY_CACHE.set(lookback, all);
+      FW_HISTORY_CACHE.set(externalTable+":"+lookback, all);
       setRows(all);
       setLoading(false);
     })();
 
     return () => { alive = false; };
-  }, [lookback]);
+  }, [lookback,externalTable]);
 
   // DWT lookup from in-memory vessels (fallback) + a set of currently-visible vessel names
   // (so search / tag filtering in the table flows through to the chart)
