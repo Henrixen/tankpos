@@ -54,25 +54,31 @@ const mapBrokerPosition=r=>{
   const v=mapPositionBase(r),coating=rowCoating(r);
   return {...v,coating,spec:{...(v.spec||{}),coated:coating||null},entered_by:String(r.source||"").toLowerCase()==="manual"?(r.entered_by||null):null};
 };
+// Each positional override has its own clock. A comment edit must never revive an old date or port.
 const applyBrokerOverride=(v,o)=>{
   const source=v._brokerSource||{};
   const baseTime=source.updated_at||v._brokerSourceUpdatedAt||source.file_date||v.fileDate||v.updatedAt||"";
-  const positionTime=o?.position_updated_at;
-  const validPositionTime=Number.isFinite(Date.parse(positionTime));
-  const validBaseTime=Number.isFinite(Date.parse(baseTime));
-  const stale=!!o&&validPositionTime&&validBaseTime&&Date.parse(positionTime)<Date.parse(baseTime);
-  const isExternal=String(source.source||v.source||"").toLowerCase()==="external";
-  const suppress=stale||(!!o&&isExternal&&validBaseTime&&!validPositionTime);
-  const original=suppress&&v._brokerSource?mapBrokerPosition(source):null;
+  const baseMs=Date.parse(baseTime);
+  const original=v._brokerSource?mapBrokerPosition(source):null;
   const base=original?{...v,date:original.date,openPort:original.openPort,comment:original.comment}:v;
-  const visible=o?{...o,...(!firstCoating(o.coating)?{coating:undefined}:{}),...(suppress?{open_date:undefined,open_port:undefined,comment:undefined}:{})}:o;
+  const fields=[["open_date","open_date_updated_at"],["open_port","open_port_updated_at"],["comment","comment_updated_at"]];
+  const visible=o?{...o}:o;
+  let latestTime=null,latestMs=-Infinity;
+  if(visible){
+    if(!firstCoating(visible.coating))visible.coating=undefined;
+    for(const [field,clock] of fields){
+      const time=o[clock],ms=Date.parse(time);
+      const current=Number.isFinite(ms)&&(!Number.isFinite(baseMs)||ms>=baseMs);
+      if(!current)visible[field]=undefined;
+      else if(ms>latestMs){latestMs=ms;latestTime=time;}
+    }
+  }
   const merged=applyOverrideBase(base,visible);
   if(o)merged._brokerOverrides={...o};
   const coating=firstCoating(merged.coating,v.coating,v.spec?.coated,rowCoating(source));
   if(coating){merged.coating=coating;merged.spec={...(merged.spec||{}),coated:coating};}
-  const manualIsLatest=validPositionTime&&Date.parse(positionTime)>=(Date.parse(baseTime)||0);
   const baseActor=String(source.source||v.source||"").toLowerCase()==="manual"?(source.entered_by||null):null;
-  return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:manualIsLatest?positionTime:baseTime,entered_by:manualIsLatest?(o?.entered_by||baseActor):baseActor};
+  return {...merged,_positionName:v._positionName||source.vessel_name||v.vessel,vessel:o?.display_name||v.vessel,subTags:Array.isArray(o?.sub_tags)?o.sub_tags:[],updatedAt:latestTime||baseTime,entered_by:latestTime?(o?.entered_by||baseActor):baseActor};
 };
 const applyCopyOverride=applyBrokerOverride;
 // Identity is tab-local. Never trust parser metadata or shared localStorage.
@@ -229,7 +235,7 @@ export default function TankPos(){
   // The positions_latest feed does not necessarily carry these fields.
   try {
     const [{data:overrides,error:overrideError},{data:manualCoatings,error:manualError}]=await Promise.all([
-      supabase.from("vessel_overrides").select("id,updated_at,position_updated_at,display_name,sub_tags,entered_by,imo_no,vessel_name,operator,note,coating,ice_class,fuel,loa,beam,cbm,dwt,built,last_cargo,tag,tags,open_date,open_port,comment"),
+      supabase.from("vessel_overrides").select("id,updated_at,position_updated_at,open_date_updated_at,open_port_updated_at,comment_updated_at,display_name,sub_tags,entered_by,imo_no,vessel_name,operator,note,coating,ice_class,fuel,loa,beam,cbm,dwt,built,last_cargo,tag,tags,open_date,open_port,comment"),
       supabase.from("positions").select("vessel_name,imo_no,coating,spec").limit(1000)
     ]);
     if(manualError)console.warn("Manual coating fallback:",manualError);
@@ -533,13 +539,13 @@ export default function TankPos(){
     const session = getBrokerSession();
     if (!session?.token) throw new Error("Please log in again before importing positions.");
     const result = await brokerRpc("broker_position_import", {p_token:session.token,p_rows:rows});
-    const saved = result.rows || [];
+    const saved = (result.rows || []).map(row=>({...row,source:"manual"}));
     invalidateCopyPositions();
     const before = vesselsRef.current;
     const parsedCoatings=coatingIndex(rows);
     const next = mergeVessels(before, saved.map(row => ({...resolvePositionCoating(mapBrokerPosition(row),parsedCoatings(row),null,vdb), operatorManual:row.operatorManual, entered_by:row.entered_by})), vdb);
     const byName = new Map(saved.map(row=>[String(row.vessel_name).trim().toUpperCase(),row]));
-    const final = next.map(v=>{const row=byName.get(String(v._positionName||v.vessel).trim().toUpperCase());return row?{...v,operator:row.operator,entered_by:row.entered_by,operatorManual:row.operatorManual}:v;});
+    const final = next.map(v=>{const row=byName.get(String(v._positionName||v.vessel).trim().toUpperCase());return row?applyBrokerOverride({...v,operator:row.operator,entered_by:row.entered_by,operatorManual:row.operatorManual,source:"manual",_brokerSource:row,_brokerSourceUpdatedAt:row.updated_at},v._brokerOverrides):v;});
     vesselsRef.current=final;
     setVessels(final);
     saveV(final);
