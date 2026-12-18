@@ -27,6 +27,17 @@ function extractCargoBatchSource(rawText) {
   return { text: lines.slice(0, end).join("\n"), source };
 }
 
+// The selected cargo list date is the report date, not the upload date.
+function selectedCargoReportTimestamp(value){
+  const m=String(value??"").trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if(!m)throw new Error("Enter the cargo list date as DD/MM/YYYY.");
+  const day=Number(m[1]),month=Number(m[2]),year=Number(m[3]);
+  const date=new Date(Date.UTC(year,month-1,day));
+  if(date.getUTCFullYear()!==year||date.getUTCMonth()!==month-1||date.getUTCDate()!==day)
+    throw new Error("Invalid cargo list date. Please check DD/MM/YYYY.");
+  return date.toISOString();
+}
+
 function ParsePanel({vessels,cargoes,onAddVessels,onAddCargoes,lockedMode,vesselDB = {}}) {
   const [posDate, setPosDate] = useState(() => {const d=new Date();return String(d.getDate()).padStart(2,"0")+"/"+String(d.getMonth()+1).padStart(2,"0")+"/"+d.getFullYear();});
   const [mode,setMode]=useState(lockedMode||"pos");
@@ -46,6 +57,7 @@ function ParsePanel({vessels,cargoes,onAddVessels,onAddCargoes,lockedMode,vessel
     if(!file||parseLock.current)return;
     parseLock.current=true;setBusy(true);setStatus({t:"info",m:"Reading spreadsheet…"});
     try{
+      const reportTimestamp=mode==="cargo"?selectedCargoReportTimestamp(posDate):null;
       const buf=await file.arrayBuffer();
       const wb=XLSX.read(buf,{type:"array",cellDates:true});
       const ws=wb.Sheets[wb.SheetNames[0]];
@@ -89,8 +101,8 @@ function ParsePanel({vessels,cargoes,onAddVessels,onAddCargoes,lockedMode,vessel
           const status=rawSt==="FIXED"?"FIXED":rawSt==="SUBS"?"SUBS":rawSt==="FAILED"?"FAILED":"";
           const cUpdated=fnd(["updated date","updated","date updated","last updated"]);
           const rawUpd=r[cUpdated];
-          const addedAt=rawUpd instanceof Date?rawUpd.toISOString():rawUpd?new Date(rawUpd).toISOString()||new Date().toISOString():new Date().toISOString();
-          return {id:"xls-"+Date.now()+"-"+idx+"-"+Math.random().toString(36).slice(2,5),charterer:String(r[cCharterer]||"").trim(),vessel,qty:fmtQ(r[cQty]),cargo:String(r[cProduct]||"").trim().toUpperCase(),load:String(r[cLoad]||"").trim(),disch:String(r[cDisch]||"").trim(),from:ls,to:le,freight:String(r[cFreight]||"").trim(),comment:String(r[cComment]||"").trim(),status,updated:addedAt};
+          const addedAt=rawUpd ? new Date(rawUpd).toISOString() : reportTimestamp;
+          return {id:"xls-"+Date.now()+"-"+idx+"-"+Math.random().toString(36).slice(2,5),charterer:String(r[cCharterer]||"").trim(),vessel,qty:fmtQ(r[cQty]),cargo:String(r[cProduct]||"").trim().toUpperCase(),load:String(r[cLoad]||"").trim(),disch:String(r[cDisch]||"").trim(),from:ls,to:le,freight:String(r[cFreight]||"").trim(),comment:String(r[cComment]||"").trim(),status,added:addedAt,updated:addedAt};
         }).filter(r=>r.charterer||r.vessel||r.load);
         if(!parsed.length){setStatus({t:"error",m:"No cargo rows found. Check column headers."});return;}
         const saved=await onAddCargoes(parsed.map(row=>normalizeCargoEntry(row)));
@@ -161,13 +173,16 @@ function ParsePanel({vessels,cargoes,onAddVessels,onAddCargoes,lockedMode,vessel
     m:"✓ "+(r.added?r.added+" added":"")+(r.updated?", "+r.updated+" updated":"")+" - "+r.total+" total"
   });
       }else{
+        const ts=selectedCargoReportTimestamp(posDate);
         const batch=extractCargoBatchSource(text);
         if (!batch.text.trim() && !img) throw new Error("No cargo rows before SOURCE ALL instruction.");
         const p=await parseCargo(batch.text||(img?"(img)":""),img,known);if(!p?.length){setStatus({t:"error",m:"No fixture data found."});return;}
-        const [dd,mm,yyyy]=posDate.split("/");const ts=(dd&&mm&&yyyy)?new Date(`${yyyy}-${mm}-${dd}`).toISOString():new Date().toISOString();
-        const stamped=p.map(v=>({...v,updated:ts,...(batch.source!==null?{source:batch.source}:{})}));
-        await onAddCargoes(stamped);setText("");setImg(null);
-        setStatus({t:"success",m:"✓ "+p.length+" fixture(s) submitted"+(batch.source?" · Source: "+batch.source:"")});
+        const stamped=p.map(v=>({...v,added:ts,updated:ts,...(batch.source!==null?{source:batch.source}:{})}));
+        const saved=await onAddCargoes(stamped);
+        if(saved===false)throw new Error("Cargo import was not saved");
+        setText("");setImg(null);
+        const reportLabel=new Date(ts).toLocaleDateString("en-GB",{timeZone:"UTC",day:"2-digit",month:"short",year:"numeric"});
+        setStatus({t:"success",m:"✓ "+(typeof saved==="number"?saved:p.length)+" fixture(s) submitted · "+reportLabel+(batch.source?" · Source: "+batch.source:"")});
       }
     }catch(e){setStatus({t:"error",m:e.message});}finally{parseLock.current=false;setBusy(false);}
   }

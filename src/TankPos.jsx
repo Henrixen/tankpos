@@ -562,12 +562,23 @@ export default function TankPos(){
 
   const addCargoes=useCallback(async(parsed)=>{
     const {initials}=requireCargoSession();
-    const stamped=parsed.map((f,i)=>({
-      ...f,
-      entered_by:initials,
-      id:f.id||("c_"+Date.now()+"_"+i+"_"+Math.random().toString(36).slice(2,6)),
-      updated:new Date().toISOString(),
-    }));
+    const importTime=new Date().toISOString();
+    const stamped=parsed.map((f,i)=>{
+      // Preserve the report date supplied by the parser. Both history filters and
+      // the Updated column use added first; the actual import/audit time is separate.
+      const reportDate=f.added||f.updated||importTime;
+      const added=new Date(reportDate);
+      const updated=new Date(f.updated||reportDate);
+      if(!Number.isFinite(added.getTime())||!Number.isFinite(updated.getTime()))
+        throw new Error("Invalid report date for cargo "+(f.charterer||f.vessel||i+1));
+      return {
+        ...f,
+        entered_by:initials,
+        id:f.id||("c_"+Date.now()+"_"+i+"_"+Math.random().toString(36).slice(2,6)),
+        added:added.toISOString(),
+        updated:updated.toISOString(),
+      };
+    });
     if(!stamped.length)return 0;
     const rows=stamped.map(c=>({...c,intelligence:c.intelligence||null,from:toISODate(c.from),to:toISODate(c.to)}));
     const {data,error}=await supabase.from("cargoes").insert(rows).select("*");
