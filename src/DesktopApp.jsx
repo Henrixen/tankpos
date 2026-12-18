@@ -1450,6 +1450,25 @@ function OpenPortAreaMap({selected,onToggle,areas}){
  </div>;
 }
 
+// Keep the visible date compact, but expose the precise report/update on hover.
+function positionTimestampTooltip(v){
+  const fmt=value=>{
+    if(!value)return "";
+    const d=new Date(value);
+    if(!Number.isFinite(d.getTime()))return "";
+    return new Intl.DateTimeFormat("en-GB",{
+      day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",
+      second:"2-digit",hourCycle:"h23",timeZone:"Europe/Oslo",timeZoneName:"short"
+    }).format(d);
+  };
+  const updated=v.updatedAt||v._brokerSource?.updated_at;
+  const report=v.fileDate||v._brokerSource?.file_date;
+  const lines=[];
+  if(fmt(updated))lines.push("Updated: "+fmt(updated));
+  if(fmt(report)&&(!fmt(updated)||Date.parse(report)!==Date.parse(updated)))lines.push("Report timestamp: "+fmt(report));
+  return lines.join("\n");
+}
+
 function DesktopApp({positionsReady:primaryPositionsReady,vessels:primaryVessels,cargoes,cargoTotal,onCargoRows,onCargoTotal,onUpdateV:primaryUpdateV,onRenameV:primaryRenameV,onUpdateC,onAddVessels:primaryAddVessels,onAddCargoes,onAddV:primaryAddV,onAddC,onDelV:primaryDelV,onDelC,hasMore,onLoadMore,onCargoSearch,vesselDBLoaded,vesselDBLoading,onLoadVesselDB,externalPositionsFileDate:primaryFileDate,copyVessels=[],copyPositionsReady=false,copyFileDate,copyBusy,copyError,onLoadCopyPositions,onCopyActiveChange,onCopyUpdateV,onCopyRenameV,onCopyAddVessels,onCopyAddV,onCopyDelV,offlineIndicator,mobile:mobileProp,onToggleLayout,layoutOverride}){
   const [maritimeAreas,setMaritimeAreas]=useState(readMaritimeRegions);
   useEffect(()=>{
@@ -4116,7 +4135,7 @@ const filtV=useMemo(()=>{
 
       {/* UPDATED */}
       {!mobile && (
-        <td style={{ ...tdCtr, color: C.faint }}>
+        <td style={{ ...tdCtr, color: C.faint }} title={positionTimestampTooltip(v)}>
           {v.updatedAt ? new Date(v.updatedAt).toLocaleDateString("en-GB",{day:"2-digit",month:"short",year:"numeric"}) : ""}
         </td>
       )}
