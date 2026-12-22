@@ -175,9 +175,48 @@ function routeDefaults(r, defaults) {
   };
 }
 
+// A one-shot sort: keep the divider and each group's existing membership.
+// Manual drag/drop continues to use the same saved route order.
+function alphabetizeRouteTokens(tokens, rows, groupFor, divider) {
+  const byKey=new Map(rows.map(row=>[row.key,row]));
+  const collator=new Intl.Collator("en",{sensitivity:"base",numeric:true,ignorePunctuation:true});
+  const split=tokens.indexOf(divider);
+  const bucketFor=(key,index)=>{
+    const row=byKey.get(key);
+    if(!row||key===divider)return null;
+    const group=groupFor(row);
+    return group==="Europe"?(index<split?"Europe:main":"Europe:other"):group;
+  };
+  const buckets=new Map();
+  tokens.forEach((key,index)=>{
+    const bucket=bucketFor(key,index);
+    if(bucket===null)return;
+    if(!buckets.has(bucket))buckets.set(bucket,[]);
+    buckets.get(bucket).push(key);
+  });
+  for(const keys of buckets.values()){
+    keys.sort((a,b)=>{
+      const left=String(byKey.get(a)?.label??"").trim();
+      const right=String(byKey.get(b)?.label??"").trim();
+      return Number(!left)-Number(!right)||collator.compare(left,right);
+    });
+  }
+  // Replace routes only within their existing slots, never move the divider or
+  // a route across the main/other boundary (even if Deepsea is interleaved).
+  const offsets=new Map();
+  return tokens.map((key,index)=>{
+    const bucket=bucketFor(key,index);
+    if(bucket===null)return key;
+    const offset=offsets.get(bucket)||0;
+    offsets.set(bucket,offset+1);
+    return buckets.get(bucket)[offset];
+  });
+}
+
 function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
   const [rows, setRows] = useState(BENCHMARK_ROUTES.map(r => routeDefaults(r, defaults)));
   const [openGroups,setOpenGroups]=useState({Europe:true,Deepsea:false});
+  const [routesLoaded,setRoutesLoaded]=useState(false);
   // Persist rate amendment dates separately from general route metadata.
   const [rateDates,setRateDates,rateDatesReady]=useCloudJson("tce-benchmark-rate-amended-v1",{});
   const savedFreight=useRef({});
@@ -214,6 +253,11 @@ function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
   const routeTokens=orderedRows.map(r=>r.key);
   const dividerIndex=savedOrder.includes(DIVIDER)?savedOrder.slice(0,savedOrder.indexOf(DIVIDER)).filter(k=>routeTokens.includes(k)).length:orderedRows.filter(r=>primaryKeys.has(r.key)).length;
   routeTokens.splice(dividerIndex,0,DIVIDER);
+  const sortReady=orderReady&&groupsReady&&routesLoaded;
+  function sortRoutesAZ(){
+    if(!sortReady)return;
+    setRouteOrder(alphabetizeRouteTokens(routeTokens,orderedRows,groupFor,DIVIDER));
+  }
   function dropRoute(e,target){e.preventDefault();const source=drag.current;drag.current=null;if(!orderReady||!source||source===target)return;const tokenGroup=k=>k===DIVIDER?"Europe":groupFor(orderedRows.find(r=>r.key===k));if(tokenGroup(source)!==tokenGroup(target))return;const next=[...routeTokens],from=next.indexOf(source);if(from<0)return;next.splice(from,1);const at=next.indexOf(target);next.splice(at<0?next.length:at+(e.clientY>e.currentTarget.getBoundingClientRect().top+e.currentTarget.getBoundingClientRect().height/2?1:0),0,source);setRouteOrder(next);}
   const dragProps=key=>({onDragOver:e=>{if(drag.current)e.preventDefault();},onDrop:e=>dropRoute(e,key)});
   const handleDrag=(e,key)=>{drag.current=key;e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",key);};
@@ -223,7 +267,7 @@ function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
     const groupRows=orderedRows.filter(r=>groupFor(r)===groupFor(row));
     const index=groupRows.findIndex(r=>r.key===key),target=groupRows[index+direction];
     if(!target)return;
-    const next=orderedRows.map(r=>r.key),from=next.indexOf(key),to=next.indexOf(target.key);
+    const next=[...routeTokens],from=next.indexOf(key),to=next.indexOf(target.key);
     [next[from],next[to]]=[next[to],next[from]];
     setRouteOrder(next);
   }
@@ -271,6 +315,7 @@ function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
     savedFreight.current=Object.fromEntries(loadedRows.map(r=>[r.key,String(r.freight??"")]));
     setDbRateDates(Object.fromEntries(data.filter(d=>d.updated_at).map(d=>[d.route_key,d.updated_at])));
     setRows(loadedRows.map(r=>({...r,tce:recalc(r)})));
+    setRoutesLoaded(true);
   }
 
   function recalc(row, bunkerOverride) {
@@ -441,9 +486,14 @@ function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
 
   return (
     <div style={CARD}>
-      <div style={{ padding:"8px 12px", background:C.bg3, borderBottom:"1px solid "+C.bd2, fontSize:12, fontWeight:700, color:C.tx, display:"flex", justifyContent:"space-between", alignItems:"center" }}>
-        <span>📍 Benchmark Routes{(orderError||inputsError)&&<span style={{marginLeft:8,fontSize:10,color:C.red}}>Could not save row order: {orderError||inputsError}</span>}</span>
-        <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+      <div style={{ padding:"8px 12px", background:C.bg3, borderBottom:"1px solid "+C.bd2, fontSize:15, fontWeight:800, color:C.tx, display:"flex", justifyContent:"space-between", alignItems:"center", flexWrap:"wrap", gap:8 }}>
+        <span>TCE Benchmark Routes{(orderError||inputsError)&&<span style={{marginLeft:8,fontSize:10,color:C.red}}>Could not save row order: {orderError||inputsError}</span>}</span>
+        <div style={{ display:"flex", alignItems:"center", gap:8, flexWrap:"wrap" }}>
+          <button type="button" onClick={sortRoutesAZ} disabled={!sortReady}
+            title="Sort main legs, other legs and Deepsea A–Z separately; drag anytime to customize"
+            style={{fontSize:11,fontWeight:700,padding:"3px 10px",borderRadius:4,border:"1px solid "+C.bd,background:C.bg2,color:C.blue,cursor:sortReady?"pointer":"not-allowed",opacity:sortReady?1:0.55,fontFamily:"inherit",whiteSpace:"nowrap"}}>
+            Sort A–Z
+          </button>
           {status && <span style={{ fontSize:11, color:C.green, fontWeight:600 }}>{status}</span>}
           <button onClick={exportSelected} title="Copy selected routes in market-report format"
             style={{ fontSize:11, fontWeight:700, padding:"3px 10px", borderRadius:4, border:"1px solid rgba(88,166,255,0.4)", background:"rgba(88,166,255,0.10)", color:C.blue, cursor:"pointer", fontFamily:"inherit" }}>
@@ -456,7 +506,7 @@ function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
 
       <div style={{display:"flex",flexDirection:"column",gap:10,padding:8}}>
       {["Europe","Deepsea"].map(group=><div key={group} style={{minWidth:0,border:"1px solid "+C.bd2,borderRadius:5}}>
-      <div style={{padding:"6px 9px",fontSize:12,color:C.blue,fontWeight:700,background:C.bg3}}><button onClick={()=>setOpenGroups(p=>({...p,[group]:!p[group]}))} style={{border:0,background:"transparent",color:C.blue,cursor:"pointer",fontWeight:700,fontSize:12}}>{openGroups[group]?"⌄":"›"} {group} <span style={{color:C.faint,fontWeight:400}}>({rows.filter(r=>groupFor(r)===group).length})</span></button><button onClick={()=>addLeg(group)} style={{float:"right",background:"transparent",color:C.blue,border:"1px solid "+C.bd,borderRadius:4,cursor:"pointer",fontSize:10}}>+ Add leg</button></div>
+      <div style={{padding:"6px 9px",fontSize:12,color:C.blue,fontWeight:700,background:C.bg3}}><button onClick={()=>setOpenGroups(p=>({...p,[group]:!p[group]}))} style={{border:0,background:"transparent",color:C.blue,cursor:"pointer",fontWeight:700,fontSize:13}}>{openGroups[group]?"⌄":"›"} {group} <span style={{color:C.faint,fontWeight:400}}>({rows.filter(r=>groupFor(r)===group).length})</span></button><button onClick={()=>addLeg(group)} style={{float:"right",background:"transparent",color:C.blue,border:"1px solid "+C.bd,borderRadius:4,cursor:"pointer",fontSize:10}}>+ Add leg</button></div>
       {openGroups[group]&&<div style={{display:"flex",flexDirection:"column",overflow:"visible"}}>
         {routeTokens.filter(token=>token===DIVIDER?group==="Europe":groupFor(orderedRows.find(r=>r.key===token))===group).map((token,routeIndex)=>{
           if(token===DIVIDER)return <div key={DIVIDER} {...dragProps(DIVIDER)} draggable={orderReady} onDragStart={e=>handleDrag(e,DIVIDER)} onDragEnd={()=>{drag.current=null;}} style={{padding:"9px 12px",cursor:"grab",color:C.blue,fontSize:11,fontWeight:700,borderTop:"2px solid "+C.blue}}>⠿ Main legs above · Other legs below — drag to move divider</div>;
@@ -573,8 +623,8 @@ function DifferentialWorkbench({rows,primaryKeys}){
   const add=(base)=>setDiffs(v=>[...v,{id:Date.now()+"-"+Math.random(),leg:"",base,diff:"",comment:""}]);
   return <div style={{padding:12,borderTop:"1px solid #284363"}}>
     <div style={{display:"flex",gap:7,alignItems:"center",marginBottom:12}}>
-      <button onClick={()=>setTab("differentials")} style={btn(tab==="differentials")}>Route differentials</button>
-      <button onClick={()=>setTab("notes")} style={btn(tab==="notes")}>Market notes, diffs and TCE ({notes.length})</button>
+      <button onClick={()=>setTab("differentials")} style={{...btn(tab==="differentials"),fontSize:13}}>Route Differentials</button>
+      <button onClick={()=>setTab("notes")} style={{...btn(tab==="notes"),fontSize:13}}>Market Notes, Diffs and TCE ({notes.length})</button>
     </div>
     {tab==="differentials"?<div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:9,overflowX:"auto"}}>
       {groups.map(r=><div key={r.key} style={{minWidth:190,border:"1px solid #284363",borderRadius:6,overflow:"hidden"}}>
@@ -623,7 +673,7 @@ function DistanceTable(){
 
   return(
     <div style={{background:C.bg2,border:"1px solid "+C.bd,borderRadius:8,padding:"14px 16px"}}>
-      <div style={{fontSize:12,fontWeight:700,color:C.faint,textTransform:"uppercase",letterSpacing:"0.08em",marginBottom:10}}>📏 Distance Table</div>
+      <div style={{fontSize:15,fontWeight:800,color:C.tx,letterSpacing:".01em",marginBottom:10}}>Distance Table</div>
       <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"flex-end"}}>
         <div>
           <div style={{fontSize:12,color:C.faint,marginBottom:3}}>FROM</div>
@@ -855,7 +905,7 @@ function TCECalculator(){
       <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(190px,0.55fr)",gap:14,marginBottom:14}}>
         <DistanceTable/>
         <div style={{...CARD,padding:"14px 16px",display:"flex",flexDirection:"column",justifyContent:"center"}}>
-          <div style={{fontSize:12,fontWeight:700,color:C.tx,textTransform:"uppercase",marginBottom:8}}>Bunker (MGO) $/mt</div>
+          <div style={{fontSize:15,fontWeight:800,color:C.tx,letterSpacing:".01em",marginBottom:8}}>Bunker (MGO) $/mt</div>
           <div style={{display:"flex",alignItems:"center",gap:8}}>
             <FmtInput value={sharedBunker} onChange={updateSharedBunker} width={90} fontSize={13} fontWeight={700}/>
             <button onClick={syncBunkerFromPBT} style={{fontSize:11,fontWeight:700,padding:"6px 12px",borderRadius:5,border:"1px solid "+C.bd,background:C.bg3,color:C.tx,cursor:"pointer"}}>↻ Refresh PBT</button>
@@ -869,8 +919,8 @@ function TCECalculator(){
           return <React.Fragment key={panelMode}>
         {/* ── LEFT: Voyage Inputs ── */}
         <div style={{...CARD,minWidth:0}}>
-          <div style={{padding:"8px 12px",background:C.bg3,borderBottom:"1px solid "+C.bd2,fontSize:12,fontWeight:700,color:C.tx}}>
-            {panelMode==="freight"?"TCE calc":"Target TCE"}
+          <div style={{padding:"8px 12px",background:C.bg3,borderBottom:"1px solid "+C.bd2,fontSize:15,fontWeight:800,color:C.tx,letterSpacing:".01em"}}>
+            {panelMode==="freight"?"TCE Calculator":"Target TCE"}
           </div>
           <div style={{padding:"10px 14px"}}>
             {/* Compact voyage inputs: all editable fields in a short top grid. */}
@@ -983,7 +1033,7 @@ function TCECalculator(){
       {stdVarsOpen && (
         <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.5)",zIndex:9998,display:"flex",alignItems:"center",justifyContent:"center"}} onClick={()=>setStdVarsOpen(false)}>
           <div onClick={e=>e.stopPropagation()} style={{background:C.bg2,border:"1px solid "+C.bd,borderRadius:8,width:360,maxWidth:"90vw",maxHeight:"85vh",overflowY:"auto"}}>
-            <div style={{position:"sticky",top:0,padding:"10px 14px",background:C.bg3,borderBottom:"1px solid "+C.bd2,fontSize:12,fontWeight:700,color:C.tx,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+            <div style={{position:"sticky",top:0,padding:"10px 14px",background:C.bg3,borderBottom:"1px solid "+C.bd2,fontSize:15,fontWeight:800,color:C.tx,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
               <span>⚙ Standard Variables</span>
               <button onClick={()=>setStdVarsOpen(false)} style={{background:"none",border:"none",color:C.faint,cursor:"pointer",fontSize:16}}>✕</button>
             </div>
