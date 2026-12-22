@@ -3388,7 +3388,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
 
               {/* ── Hidden light-themed export node — captured for PNG/print instead of the dark editor above ── */}
               <div className="pos-print-wrap" style={{ height: 0, overflow: "hidden" }}>
-              <div ref={lightExportRef} className="pos-print" style={{ width: 700, background: "#ffffff", color: "#16233f", fontFamily: "-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" }}>
+              <div ref={lightExportRef} className="pos-print" style={{ width: 700, boxSizing: "content-box", border: "3px solid #0b1f3f", background: "#ffffff", color: "#16233f", fontFamily: "-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" }}>
                 <div style={{background:"#0b1f3f",padding:"14px 18px",display:"grid",gridTemplateColumns:"1fr auto 1fr",alignItems:"center",gap:14}}>
                   <div style={{fontSize:12,fontWeight:600,color:"#c9d8ee"}}>{intermediateTitle}</div>
                   <img src={INTERMEDIATE_HEADER_LOGO} alt="Steem1960 Shipbrokers" style={{width:190,height:50,objectFit:"contain",background:"#fff",borderRadius:4,padding:"3px 6px",boxSizing:"border-box"}} />
@@ -3465,7 +3465,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
                     <div style={{...reportHeadingStyle,marginBottom:8}}>Recent fixtures</div>
                     <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed", fontSize: 10 }}>
                       <colgroup>
-                        {(fixtureNotesVisible?[10,10,14,7,9,11,11,15,13]:[11,16,7,10,13,13,17,13]).map((w,i)=><col key={i} style={{width:w+"%"}}/>)}
+                        {(fixtureNotesVisible?[10,9,14,10,8,11,11,14,13]:[11,15,10,9,13,13,16,13]).map((w,i)=><col key={i} style={{width:w+"%"}}/>)}
                       </colgroup>
                       <thead><tr style={{ background: "#eaf2fc" }}>
                         {["Charterer", ...(fixtureNotesVisible?["Note"]:[]), "Vessel", "Qty", "Cargo", "Load", "Disch", "Laycan", "Freight"].map(h => (
@@ -3478,7 +3478,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
                             <td style={{ padding: "4px 6px" }}>{f.charterer || ""}</td>
                             {fixtureNotesVisible&&<td style={{padding:"4px 6px",whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{f.note??""}</td>}
                             <td style={{ padding: "4px 6px" }}>{f.vessel || ""}</td>
-                            <td style={{ padding: "4px 6px" }}>{f.qty ?? ""}</td>
+                            <td style={{ padding: "4px 6px", whiteSpace: "nowrap" }}>{f.qty ?? ""}</td>
                             <td style={{ padding: "4px 6px" }}>{f.cargo || ""}</td>
                             <td style={{ padding: "4px 6px" }}>{f.load || ""}</td>
                             <td style={{ padding: "4px 6px" }}>{f.disch || ""}</td>
