@@ -913,6 +913,26 @@ function normalizeReportFixture(fixture){
   if(!fixture._textOverrides?.freight)next.freight=reportFixtureFreight(fixture.freight);
   return next;
 }
+function normalizeIntermediateFixtures(rows){
+  return (Array.isArray(rows)?rows:[]).map((f,i)=>normalizeReportFixture({...f,_reportExportId:String(f._reportExportId||`legacy-${i}`)}));
+}
+function sortReportFixtures(rows,sort){
+  return sort?.key?[...rows].sort((a,b)=>sort.dir*String(a[sort.key]??"").localeCompare(String(b[sort.key]??""),undefined,{numeric:true,sensitivity:"base"})):rows;
+}
+function reorderIntermediateFixtures(rows,sort,sourceId,targetId,side){
+  const ordered=sortReportFixtures(rows,sort);
+  if(sourceId===targetId)return rows;
+  const from=ordered.findIndex(f=>f._reportExportId===sourceId);
+  if(from<0||!ordered.some(f=>f._reportExportId===targetId))return rows;
+  const next=[...ordered], [moved]=next.splice(from,1);
+  const target=next.findIndex(f=>f._reportExportId===targetId);
+  next.splice(target+(side==="after"?1:0),0,moved);
+  return next;
+}
+const INTERMEDIATE_FIXTURE_COLUMNS=[
+  ["charterer","Charterer"],["note","Note"],["vessel","Vessel"],["qty","Qty"],["cargo","Cargo"],
+  ["load","Load"],["disch","Disch"],["laycanFrom","From"],["laycanTo","To"],["freight","Freight"]
+];
 function reportFixtureFreight(value){
   const raw=String(value??"").trim();
   if(!raw)return "";
@@ -1049,6 +1069,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
   const [rateGrid, setRateGrid] = useState({});
   const [tceEarnings, setTceEarnings] = useState({});
   const [fixtures, setFixtures] = useState([]);
+  const [fixtureNotesVisible,setFixtureNotesVisible]=useState(false);
   const [quotes, setQuotes] = useState([]);
   const [reportDate, setReportDate] = useState(()=>new Date().toLocaleDateString("sv-SE",{timeZone:"Europe/Oslo"}));
   const [intermediateTitle, setIntermediateTitle] = useState("Intermediate Summary");
@@ -1370,7 +1391,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
     vessel:c.vessel||"", charterer:c.charterer||"", qty:c.qty??"", cargo:c.cargo||"",
     load:c.load||c.loadPort||"", disch:c.disch||c.dischPort||"",
     laycanFrom:c.from||c.laycanFrom||"", laycanTo:c.to||c.laycanTo||"",
-    freight:reportFixtureFreight(c.freight)
+    freight:reportFixtureFreight(c.freight),_reportExportId:crypto.randomUUID()
   });
   async function confirmCargoImport() {
     if (!selectedCargoes?.length || cargoImportBusy) return;
@@ -1381,7 +1402,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
         const {data,error} = await supabase.from("reports").select("*").eq("id",cargoImportChoice).single();
         if (error || !data) throw error || new Error("Saved report not found");
         await loadReport(cargoImportChoice);
-        setFixtures([...(Array.isArray(data.fixtures)?data.fixtures:[]).map(f=>normalizeReportFixture({...f,freight:f._textOverrides?.freight?f.freight:reportFixtureFreight(f.freight)})),...incoming]);
+        setFixtures([...(data.report_type==="Intermediate"?normalizeIntermediateFixtures(data.fixtures):(Array.isArray(data.fixtures)?data.fixtures:[]).map(normalizeReportFixture)),...incoming]);
       } else {
         setActiveMarketReportId(null);setReportName("");setSaveReportCopy(false);
         setReportType("Intermediate");
@@ -1788,8 +1809,31 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
   const [routeColumns,setRouteColumns] = useState({lastWeek:true,comment:true});
   const [routeTitles,setRouteTitles] = useState({spot:"Spot",lastWeek:"Last week",comment:"Comment"});
   const [fixtureSort,setFixtureSort] = useState({key:null,dir:1});
-  const sortedFixtures = fixtureSort.key ? [...fixtures].sort((a,b)=>fixtureSort.dir*String(a[fixtureSort.key]??"").localeCompare(String(b[fixtureSort.key]??""),undefined,{numeric:true,sensitivity:"base"})) : fixtures;
+  const sortedFixtures = sortReportFixtures(fixtures,fixtureSort);
+  const fixtureColumns=INTERMEDIATE_FIXTURE_COLUMNS.filter(([field])=>field!=="note"||fixtureNotesVisible);
   const toggleFixtureSort = key=>setFixtureSort(p=>({key,dir:p.key===key?-p.dir:1}));
+  const fixtureDrag=useRef(null),[fixtureDrop,setFixtureDrop]=useState(null);
+  function clearFixtureDrag(){fixtureDrag.current=null;setFixtureDrop(null);}
+  function moveFixture(sourceId,targetId,side){
+    if(!sourceId||sourceId===targetId)return;
+    setFixtures(p=>reorderIntermediateFixtures(p,fixtureSort,sourceId,targetId,side));
+    setFixtureSort({key:null,dir:1});
+    setPendingFixtureDelete(null);
+  }
+  function toggleFixtureNotes(){
+    if(fixtureNotesVisible&&fixtureSort.key==="note"){
+      setFixtures(p=>sortReportFixtures(p,fixtureSort));
+      setFixtureSort({key:null,dir:1});
+    }
+    setFixtureNotesVisible(v=>!v);
+  }
+  function dropFixture(e,targetId){
+    if(!fixtureDrag.current)return;
+    e.preventDefault();
+    const rect=e.currentTarget.getBoundingClientRect();
+    moveFixture(fixtureDrag.current,targetId,e.clientY>=rect.top+rect.height/2?"after":"before");
+    clearFixtureDrag();
+  }
   const benchmarkDrag=useRef(null),[benchmarkDrop,setBenchmarkDrop]=useState(null);
   const dropBenchmark=to=>{const key=benchmarkDrag.current;if(key==null)return;setBenchmarkRows(rows=>moveReportRow(rows,rows.findIndex(r=>r.key===key),rows.findIndex(r=>r.key===to)));benchmarkDrag.current=null;setBenchmarkDrop(null);};
   const reportHeadingStyle={background:"#d8e7f8",color:"#0b2850",padding:"7px 10px",borderLeft:"4px solid #377dc8",fontWeight:800,fontSize:12,letterSpacing:"0.055em",textTransform:"uppercase"};
@@ -1853,6 +1897,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
     finally { setDeleteReportBusy(false); }
   }
   function initRateGrid(type) {
+    setFixtureSort({key:null,dir:1});setFixtureNotesVisible(false);setExcludedFixtureIds([]);setPendingFixtureDelete(null);clearFixtureDrag();
     const G = {
       "Intermediate": { "5kt": { "ARA-Dublin": "", "ARA-Thames": "", "Mongstad-ARA": "" }, "10kt": { "ARA-Dublin": "", "ARA-Thames": "", "Mongstad-ARA": "" }, "18kt": { "ARA-Dublin": "", "ARA-Thames": "", "Mongstad-ARA": "" } },
       "Asia to Europe": { "25kt": { "Sing-ARA": "", "China-ARA": "" }, "35kt": { "Sing-ARA": "", "China-ARA": "" }, "45kt": { "Sing-ARA": "", "China-ARA": "" } },
@@ -1919,8 +1964,8 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
       const savedName=marketReportSaveName(reportName,reportType,saveReportCopy,savedReports);
       const payload = { report_type: reportType, report_date: reportDate, commentary,
         rate_grid: { ...rateGrid, __marketEditor: { headings: marketHeadings, intermediateTitle, reportName:savedName, asiaReport, weeklyHistory:historyForSave,
-          benchmarks: benchmarkRows, drivers: driverBullets, tceStats, handy, handyCommentary, handySegments, importedFixingChart,routeColumns,routeTitles,intermediateRoutesLabel,marketHeadings, excludedFixtureIds, excludedBenchmarkKeys, excludedCharterers, recipientCharterer } },
-        tce_earnings: tceEarnings, fixtures:fixtures.map(normalizeReportFixture), quotes };
+          benchmarks: benchmarkRows, drivers: driverBullets, tceStats, handy, handyCommentary, handySegments, importedFixingChart,routeColumns,routeTitles,intermediateRoutesLabel,marketHeadings, fixtureNotesVisible, excludedFixtureIds, excludedBenchmarkKeys, excludedCharterers, recipientCharterer } },
+        tce_earnings: tceEarnings, fixtures:(reportType==="Intermediate"?sortedFixtures:fixtures).map(normalizeReportFixture), quotes };
       // A copy always inserts a new report, even when its date matches the original.
       const query = activeMarketReportId && !saveReportCopy
         ? supabase.from("reports").update(payload).eq("id", activeMarketReportId).select("id").single()
@@ -1943,8 +1988,10 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
       setReportType(data.report_type); setReportDate(data.report_date || reportDate);
       setCommentary(data.commentary || ""); setRateGrid(data.rate_grid && typeof data.rate_grid==="object" ? data.rate_grid : {});
       setImportedFixingChart(data.rate_grid?.__marketEditor?.importedFixingChart||null);
-      setTceEarnings(data.tce_earnings && typeof data.tce_earnings==="object" ? data.tce_earnings : {}); setFixtures(Array.isArray(data.fixtures)?data.fixtures.map(normalizeReportFixture):[]); setQuotes(Array.isArray(data.quotes)?data.quotes:[]);
+      setTceEarnings(data.tce_earnings && typeof data.tce_earnings==="object" ? data.tce_earnings : {}); setFixtures(data.report_type==="Intermediate"?normalizeIntermediateFixtures(data.fixtures):Array.isArray(data.fixtures)?data.fixtures.map(normalizeReportFixture):[]); setQuotes(Array.isArray(data.quotes)?data.quotes:[]);
       const editor = data.rate_grid?.__marketEditor;
+      setFixtureNotesVisible(data.report_type==="Intermediate"&&editor?.fixtureNotesVisible===true);
+      setFixtureSort({key:null,dir:1});setPendingFixtureDelete(null);clearFixtureDrag();
       setWeeklyHistory({...editor?.weeklyHistory,schema:2,series:savedWeeklySeries([data])});weeklyDirty.current={};
       setReportName(editor?.reportName || "");setSaveReportCopy(false);
       setIntermediateTitle(editor?.intermediateTitle || "Intermediate Summary");
@@ -2003,7 +2050,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
 
   const liveReportId=section==="market"?activeMarketReportId:section==="quick"?activeQuickId:section==="poslist"?activePositionId:null;
   const liveReportLabel=section==="market"?`${reportType||"Market"} · ${reportName||reportDate||"New report"}`:section==="quick"?`Quick Positions · ${quickReportName||quickTitle}`:section==="poslist"?`Position List · ${positionReportName||posTitle}`:"Reports";
-  const liveDraft=section==="market"?{reportType,reportDate,reportName,commentary,rateGrid,marketHeadings,intermediateTitle,asiaReport,weeklyHistory,benchmarkRows,driverBullets,tceStats,handy,handyCommentary,handySegments,importedFixingChart,routeColumns,routeTitles,intermediateRoutesLabel,excludedFixtureIds,excludedBenchmarkKeys,excludedCharterers,recipientCharterer,tceEarnings,fixtures,quotes}:section==="quick"?{quickReportName,quickTitle,quickRows,quickRemovedKeys,quickSelectedTags,quickUpdatedFilter,quickExcludedOperators,quickTableSort,quickExportSections,quickSpecs,quickIncludeComments,quickMinAge,quickExcludeOther,quickNapStar,quickComparison,quickCompareIncluded,quickCompareLabel,quickSent}:{positionReportName,posTitle,posSubtitle,posDate,reportVessels,positionColumns,positionChartSettings,positionCharts,posGroupBy,regionMode,outputSort,sortByDate,segmentNames,positionPreviewWidth};
+  const liveDraft=section==="market"?{reportType,reportDate,reportName,commentary,rateGrid,marketHeadings,intermediateTitle,asiaReport,weeklyHistory,benchmarkRows,driverBullets,tceStats,handy,handyCommentary,handySegments,importedFixingChart,routeColumns,routeTitles,intermediateRoutesLabel,excludedFixtureIds,excludedBenchmarkKeys,excludedCharterers,recipientCharterer,tceEarnings,fixtures,fixtureNotesVisible,fixtureSort,quotes}:section==="quick"?{quickReportName,quickTitle,quickRows,quickRemovedKeys,quickSelectedTags,quickUpdatedFilter,quickExcludedOperators,quickTableSort,quickExportSections,quickSpecs,quickIncludeComments,quickMinAge,quickExcludeOther,quickNapStar,quickComparison,quickCompareIncluded,quickCompareLabel,quickSent}:{positionReportName,posTitle,posSubtitle,posDate,reportVessels,positionColumns,positionChartSettings,positionCharts,posGroupBy,regionMode,outputSort,sortByDate,segmentNames,positionPreviewWidth};
   const reportLive=useReportLive({id:liveReportId,label:liveReportLabel,draft:liveDraft,busy:marketSaveBusy||listSaveBusy,onList:loadSavedReports,onLoad:(id,safe)=>section==="market"?loadReport(id,safe):section==="quick"?loadQuickPositions(id,safe):loadPositionList(id,safe)});
 
   // Track each editor's last saved/loaded draft so creating a new report only
@@ -3261,7 +3308,9 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
               <div style={{ background: C.bg2, border: "1px solid " + C.bd, borderRadius: 8, padding: 12 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                   <div style={{ fontSize: 12, fontWeight: 700, color: C.tx, textTransform: "uppercase", letterSpacing: "0.05em" }}>Recent fixtures</div>
-                  <div style={{display:"flex",alignItems:"center",gap:10}}>{emailSectionTick("fixtures")}<button type="button" className="no-export" disabled={!fixtures.length} title="Remove all cargoes from this report only" onClick={()=>{setFixtures([]);setExcludedFixtureIds([]);setPendingFixtureDelete(null);}} style={{background:"transparent",border:"1px solid rgba(251,113,133,.4)",borderRadius:3,color:"#fb7185",fontSize:10,fontWeight:700,padding:"3px 8px",cursor:fixtures.length?"pointer":"default",opacity:fixtures.length?1:0.4}}>Remove all cargoes</button><button onClick={() => setFixtures(p => [...p, { vessel: "", charterer: "", qty: "", cargo: "", load: "", disch: "", laycanFrom: "", laycanTo: "", freight: "" }])} className="no-export"
+                  <div style={{display:"flex",alignItems:"center",gap:10}}>{emailSectionTick("fixtures")}
+                  <button type="button" className="no-export" aria-pressed={fixtureNotesVisible} title="Show or hide Note in the fixture table and exported report" onClick={toggleFixtureNotes} style={{background:fixtureNotesVisible?"rgba(58,130,246,.16)":"transparent",border:"1px solid "+(fixtureNotesVisible?ACCENT:C.bd),borderRadius:3,color:fixtureNotesVisible?ACCENT:C.dim,fontSize:10,fontWeight:700,padding:"3px 8px",cursor:"pointer",whiteSpace:"nowrap"}}>{fixtureNotesVisible?"✓ Note":"+ Note"}</button>
+                  <button type="button" className="no-export" disabled={!fixtures.length} title="Remove all cargoes from this report only" onClick={()=>{setFixtures([]);setExcludedFixtureIds([]);setPendingFixtureDelete(null);setFixtureSort({key:null,dir:1});clearFixtureDrag();}} style={{background:"transparent",border:"1px solid rgba(251,113,133,.4)",borderRadius:3,color:"#fb7185",fontSize:10,fontWeight:700,padding:"3px 8px",cursor:fixtures.length?"pointer":"default",opacity:fixtures.length?1:0.4}}>Remove all cargoes</button><button onClick={() => setFixtures(p => [...p, { vessel: "", charterer: "", qty: "", cargo: "", load: "", disch: "", laycanFrom: "", laycanTo: "", freight: "",note:"",_reportExportId:crypto.randomUUID() }])} className="no-export"
                     style={{ background: ACCENT, border: "none", borderRadius: 3, color: "#fff", fontSize: 10, fontWeight: 700, padding: "3px 8px", cursor: "pointer" }}>+ Add</button></div>
                 </div>
                 {fixtures.length === 0 ? <div style={{ padding: 10, textAlign: "center", color: C.faint, fontSize: 10 }}>None yet — select cargoes in the Cargoes tab to import, or add manually</div> : (
@@ -3269,15 +3318,27 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
                     <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11, minWidth: 640 }}>
                       <thead><tr>
                         <th className="no-export" style={{padding:"5px 6px",width:24}} title="Include all fixtures"><input type="checkbox" aria-label="Include all fixtures in email" style={exportCheckboxStyle} checked={fixtures.length>0 && fixtures.every((f,i)=>fixtureIsIncluded(f,i))} onChange={e=>setExcludedFixtureIds(e.target.checked?[]:fixtures.map((f,i)=>fixtureId(f,i)))}/></th>
-                        {["Charterer", "Vessel", "Qty", "Cargo", "Load", "Disch", "From", "To", "Freight", ""].map((h,hi) => (
-                          <th key={h} onClick={()=>h&&toggleFixtureSort(["charterer","vessel","qty","cargo","load","disch","laycanFrom","laycanTo","freight"][hi])} style={{ padding: "5px 8px", textAlign: "left", fontSize: 9, fontWeight: 700, color: C.dim, textTransform: "uppercase",cursor:h?"pointer":"default" }}>{h}{fixtureSort.key===["charterer","vessel","qty","cargo","load","disch","laycanFrom","laycanTo","freight"][hi]?(fixtureSort.dir===1?" ▲":" ▼"):""}</th>
+                        <th className="no-export" style={{width:22,padding:"3px 2px"}} title="Drag to rearrange fixtures"/>
+                        {fixtureColumns.map(([field,label])=>(
+                          <th key={field} onClick={()=>toggleFixtureSort(field)} style={{padding:"5px 8px",textAlign:"left",fontSize:9,fontWeight:700,color:C.dim,textTransform:"uppercase",cursor:"pointer",whiteSpace:"nowrap"}}>{label}{fixtureSort.key===field?(fixtureSort.dir===1?" ▲":" ▼"):""}</th>
                         ))}
+                        <th className="no-export"/>
                       </tr></thead>
                       <tbody>
-                        {sortedFixtures.map((f, displayIndex) => {const i=fixtures.indexOf(f);return (
-                          <tr key={i} style={{ borderTop: "1px solid " + C.bd, opacity: fixtureIsIncluded(f,i)?1:0.42 }}>
+                        {sortedFixtures.map((f, displayIndex) => {const i=fixtures.indexOf(f),id=fixtureId(f,i);return (
+                          <tr key={id}
+                            onDragOver={e=>{if(!fixtureDrag.current||fixtureDrag.current===id)return;e.preventDefault();e.dataTransfer.dropEffect="move";const rect=e.currentTarget.getBoundingClientRect();const side=e.clientY>=rect.top+rect.height/2?"after":"before";setFixtureDrop(prev=>prev?.id===id&&prev.side===side?prev:{id,side});}}
+                            onDrop={e=>dropFixture(e,id)}
+                            style={{borderTop:"1px solid "+C.bd,opacity:fixtureIsIncluded(f,i)?1:0.42,background:fixtureDrop?.id===id?"rgba(58,130,246,.12)":undefined,boxShadow:fixtureDrop?.id===id?(fixtureDrop.side==="before"?"inset 0 2px "+ACCENT:"inset 0 -2px "+ACCENT):undefined}}>
                             <td className="no-export" style={{padding:"3px 6px"}}><input type="checkbox" aria-label={`Include ${f.vessel || f.charterer || "fixture"} in email`} style={exportCheckboxStyle} checked={fixtureIsIncluded(f,i)} disabled={chartererIsExcluded(f)} title={chartererIsExcluded(f)?"Excluded by charterer filter / recipient selection":"Include in email"} onChange={()=>toggleExcluded(setExcludedFixtureIds,fixtureId(f,i))}/></td>
-                            {["charterer", "vessel", "qty", "cargo", "load", "disch", "laycanFrom", "laycanTo", "freight"].map(field => (
+                            <td className="no-export" style={{padding:"3px 2px",width:22}}>
+                              <button type="button" draggable title="Drag to reorder, or use Up / Down arrow keys" aria-label={`Move fixture ${f.vessel||f.charterer||displayIndex+1}`}
+                                onDragStart={e=>{fixtureDrag.current=id;e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",id);}}
+                                onDragEnd={clearFixtureDrag}
+                                onKeyDown={e=>{if(e.key!=="ArrowUp"&&e.key!=="ArrowDown")return;e.preventDefault();const direction=e.key==="ArrowUp"?-1:1,targetIndex=displayIndex+direction;if(targetIndex<0||targetIndex>=sortedFixtures.length)return;const target=sortedFixtures[targetIndex];moveFixture(id,fixtureId(target,fixtures.indexOf(target)),direction<0?"before":"after");}}
+                                style={{background:"transparent",border:0,padding:"2px 3px",color:C.dim,cursor:"grab",fontSize:14,lineHeight:1,userSelect:"none"}}>☰</button>
+                            </td>
+                            {fixtureColumns.map(([field]) => (
                               <td key={field} style={{ padding: "3px 5px" }}>
                                 {field === "freight" ? (
                                   <input value={(f._textOverrides?.freight?f.freight:reportFixtureFreight(f.freight)) || ""} onChange={e => setFixtures(p => { const n = [...p]; n[i] = { ...n[i], freight: e.target.value, _textOverrides:{...n[i]._textOverrides,freight:true} }; return n; })}
@@ -3286,19 +3347,19 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
                                     className="rpt-edit" style={{ width: 135, fontSize: 11 }} placeholder="USD 250K LS" />
                                 ) : (
                                   <input value={f[field] || ""} onChange={e => setFixtures(p => { const n = [...p]; n[i] = { ...n[i], [field]: e.target.value, ...(REPORT_FIXTURE_TEXT_FIELDS.includes(field)?{_textOverrides:{...n[i]._textOverrides,[field]:true}}:{}) }; return n; })}
-                                    className="rpt-edit" style={{ width: field === "qty" ? 65 : field === "vessel" ? 155 : field === "load" || field === "disch" ? 145 : field === "charterer" ? 120 : 100, fontSize: 11 }} />
+                                    className="rpt-edit" style={{ width: field === "note" ? 100 : field === "qty" ? 65 : field === "vessel" ? 155 : field === "load" || field === "disch" ? 145 : field === "charterer" ? 120 : 100, fontSize: 11 }} />
                                 )}
                               </td>
                             ))}
                             <td style={{ padding: "3px 5px" }}>
-                              {pendingFixtureDelete === i ? (
+                              {pendingFixtureDelete === id ? (
                                 <span className="no-export" style={{ display: "flex", gap: 4 }}>
-                                  <button onClick={() => { setFixtures(p => p.filter((_, j) => j !== i)); setPendingFixtureDelete(null); }}
+                                  <button onClick={() => { setFixtures(p => p.filter(x=>x._reportExportId!==id));setExcludedFixtureIds(p=>p.filter(x=>x!==id));setPendingFixtureDelete(null); }}
                                     style={{ background: C.red, border: "none", borderRadius: 3, color: "#fff", fontSize: 9, fontWeight: 700, padding: "2px 6px", cursor: "pointer" }}>Delete</button>
                                   <button onClick={() => setPendingFixtureDelete(null)} style={{ background: "none", border: "1px solid " + C.bd, borderRadius: 3, color: C.dim, fontSize: 9, padding: "2px 6px", cursor: "pointer" }}>✕</button>
                                 </span>
                               ) : (
-                                <button onClick={() => setPendingFixtureDelete(i)} className="no-export" style={{ background: "none", border: "none", color: C.red, cursor: "pointer", fontSize: 12 }}>✕</button>
+                                <button onClick={() => setPendingFixtureDelete(id)} className="no-export" style={{ background: "none", border: "none", color: C.red, cursor: "pointer", fontSize: 12 }}>✕</button>
                               )}
                             </td>
                           </tr>
@@ -3404,12 +3465,10 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
                     <div style={{...reportHeadingStyle,marginBottom:8}}>Recent fixtures</div>
                     <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed", fontSize: 10 }}>
                       <colgroup>
-                        <col style={{width:"11%"}}/><col style={{width:"16%"}}/><col style={{width:"7%"}}/><col style={{width:"10%"}}/>
-                        <col style={{width:"13%"}}/><col style={{width:"13%"}}/><col style={{width:"17%"}}/>
-                        <col style={{width:"13%"}}/>
+                        {(fixtureNotesVisible?[10,10,14,7,9,11,11,15,13]:[11,16,7,10,13,13,17,13]).map((w,i)=><col key={i} style={{width:w+"%"}}/>)}
                       </colgroup>
                       <thead><tr style={{ background: "#eaf2fc" }}>
-                        {["Charterer", "Vessel", "Qty", "Cargo", "Load", "Disch", "Laycan", "Freight"].map(h => (
+                        {["Charterer", ...(fixtureNotesVisible?["Note"]:[]), "Vessel", "Qty", "Cargo", "Load", "Disch", "Laycan", "Freight"].map(h => (
                           <th key={h} style={{ padding: "4px 6px", textAlign: "left", fontWeight: 600, color: "#6b7280", whiteSpace:"nowrap" }}>{h}</th>
                         ))}
                       </tr></thead>
@@ -3417,6 +3476,7 @@ function ReportsTab({ selectedVessels = [], allVessels = [], selectedCargoes = [
                         {visibleExportFixtures.map((f, i) => (
                           <tr key={i} style={{ borderTop: "1px solid #d9e2ef" }}>
                             <td style={{ padding: "4px 6px" }}>{f.charterer || ""}</td>
+                            {fixtureNotesVisible&&<td style={{padding:"4px 6px",whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{f.note??""}</td>}
                             <td style={{ padding: "4px 6px" }}>{f.vessel || ""}</td>
                             <td style={{ padding: "4px 6px" }}>{f.qty ?? ""}</td>
                             <td style={{ padding: "4px 6px" }}>{f.cargo || ""}</td>
