@@ -213,6 +213,12 @@ function alphabetizeRouteTokens(tokens, rows, groupFor, divider) {
   });
 }
 
+function RouteDragHandle(){
+  return <span aria-hidden="true" style={{display:"inline-flex",flexDirection:"column",gap:2,width:11,pointerEvents:"none"}}>
+    {[0,1,2].map(n=><span key={n} style={{height:1.5,width:"100%",borderRadius:1,background:"currentColor"}}/>)}
+  </span>;
+}
+
 function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
   const [rows, setRows] = useState(BENCHMARK_ROUTES.map(r => routeDefaults(r, defaults)));
   const [openGroups,setOpenGroups]=useState({Europe:true,Deepsea:false});
@@ -509,14 +515,14 @@ function BenchmarkRoutes({ defaults, sharedBunker, updateSharedBunker }) {
       <div style={{padding:"6px 9px",fontSize:12,color:C.blue,fontWeight:700,background:C.bg3}}><button onClick={()=>setOpenGroups(p=>({...p,[group]:!p[group]}))} style={{border:0,background:"transparent",color:C.blue,cursor:"pointer",fontWeight:700,fontSize:13}}>{openGroups[group]?"⌄":"›"} {group} <span style={{color:C.faint,fontWeight:400}}>({rows.filter(r=>groupFor(r)===group).length})</span></button><button onClick={()=>addLeg(group)} style={{float:"right",background:"transparent",color:C.blue,border:"1px solid "+C.bd,borderRadius:4,cursor:"pointer",fontSize:10}}>+ Add leg</button></div>
       {openGroups[group]&&<div style={{display:"flex",flexDirection:"column",overflow:"visible"}}>
         {routeTokens.filter(token=>token===DIVIDER?group==="Europe":groupFor(orderedRows.find(r=>r.key===token))===group).map((token,routeIndex)=>{
-          if(token===DIVIDER)return <div key={DIVIDER} {...dragProps(DIVIDER)} draggable={orderReady} onDragStart={e=>handleDrag(e,DIVIDER)} onDragEnd={()=>{drag.current=null;}} style={{padding:"9px 12px",cursor:"grab",color:C.blue,fontSize:11,fontWeight:700,borderTop:"2px solid "+C.blue}}>⠿ Main legs above · Other legs below — drag to move divider</div>;
+          if(token===DIVIDER)return <div key={DIVIDER} {...dragProps(DIVIDER)} draggable={orderReady} onDragStart={e=>handleDrag(e,DIVIDER)} onDragEnd={()=>{drag.current=null;}} style={{padding:"9px 12px",cursor:"grab",color:C.blue,fontSize:11,fontWeight:700,borderTop:"2px solid "+C.blue}}><span aria-hidden="true" style={{display:"inline-flex",marginRight:6,verticalAlign:"middle"}}><RouteDragHandle/></span>Main legs above · Other legs below — drag to move divider</div>;
           const r=orderedRows.find(x=>x.key===token);if(!r)return null;
           const isOpen = !!expanded[r.key];
           return (
           <div key={r.key} {...dragProps(r.key)} style={{borderBottom:"1px solid rgba(255,255,255,.05)",padding:"7px 12px"}}>
             <div style={{ display:"flex", gap:8, alignItems:"center" }}>
               
-              <span draggable={orderReady} onDragStart={e=>handleDrag(e,r.key)} onDragEnd={()=>{drag.current=null;}} title="Drag route to reorder" style={{cursor:"grab",color:C.dim}}>⠿</span>
+              <span draggable={orderReady} onDragStart={e=>handleDrag(e,r.key)} onDragEnd={()=>{drag.current=null;}} title="Drag route to reorder" style={{cursor:"grab",color:C.dim,display:"inline-flex",alignItems:"center",justifyContent:"center",width:15,height:24,flexShrink:0}}><RouteDragHandle/></span>
               <button onClick={()=>setExpanded(p=>({...p,[r.key]:!p[r.key]}))}
                 style={{background:"none", border:"none", color:C.faint, cursor:"pointer", fontSize:16, padding:0, width:18}}>
                 {isOpen?"▾":"▸"}
@@ -609,51 +615,115 @@ function DifferentialWorkbench({rows,primaryKeys}){
   const [tab,setTab]=useState("differentials");
   const [diffs,setDiffs,diffsReady,diffsError]=useCloudJson("tce-differentials",[]);
   const [notes,setNotes,notesReady,notesError]=useCloudJson("tce-market-notes",[]);
+  // Store display titles and custom sections separately from the existing
+  // differential rows, whose stable base keys must never change on rename.
+  const [sections,setSections,sectionsReady,sectionsError]=useCloudJson("tce-differential-sections-v1",{titles:{},custom:[]});
   const [subject,setSubject]=useState("");
   const [body,setBody]=useState("");
   const [expandedNote,setExpandedNote]=useState(null);
+  const [editingNote,setEditingNote]=useState(null);
   const [pendingDelete,setPendingDelete]=useState(null);
+  const newSectionInput=useRef(null);
   const benchmarkOrder=["kaarstoe_ara","ara_thames","pjg_ara","ara_dublin","gdansk_ara"];
   const refs=benchmarkOrder.map(key=>rows.find(r=>r.key===key)).filter(Boolean);
-  const groups=refs.slice(0,4);
-  const input={background:"#071426",border:"1px solid #284363",color:"#c7dfff",borderRadius:4,padding:"6px 7px",fontSize:11,minWidth:0,width:"100%",boxSizing:"border-box"};
-  const btn=(active=false)=>({border:"1px solid "+(active?"#4489e7":"#284363"),background:active?"#19385e":"#0d2038",color:active?"#fff":"#a5bedc",borderRadius:5,padding:"7px 13px",fontSize:11,fontWeight:700,cursor:"pointer"});
+  const defaults=refs.slice(0,4).map(r=>({key:r.key,label:r.label}));
+  const custom=Array.isArray(sections?.custom)?sections.custom:[];
+  const titles=sections?.titles||{};
+  const groupsByKey=new Map(defaults.map(r=>[r.key,r]));
+  for(const section of custom){if(section?.key&&!groupsByKey.has(section.key))groupsByKey.set(section.key,section);}
+  // Recover any saved differential group that is no longer in the four
+  // original default cards, including routes removed from the benchmark.
+  for(const d of diffs){if(d.base&&!groupsByKey.has(d.base))groupsByKey.set(d.base,{key:d.base,label:rows.find(r=>r.key===d.base)?.label||String(d.base)});}
+  const groups=[...groupsByKey.values()];
+  const input={background:"#071426",border:"1px solid #284363",color:"#c7dfff",borderRadius:4,padding:"6px 7px",fontSize:11,minWidth:0,width:"100%",boxSizing:"border-box",fontFamily:"inherit"};
+  const btn=(active=false)=>({border:"1px solid "+(active?"#4489e7":"#284363"),background:active?"#19385e":"#0d2038",color:active?"#fff":"#a5bedc",borderRadius:5,padding:"7px 13px",fontSize:11,fontWeight:700,cursor:"pointer",fontFamily:"inherit"});
+  const iconBtn={border:0,background:"transparent",fontSize:15,cursor:"pointer",padding:"2px 4px",flexShrink:0,color:"#88a9d1"};
+  const grid={display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))",gap:9,alignItems:"start"};
+  const card={minWidth:0,border:"1px solid #284363",borderRadius:6,overflow:"hidden"};
+  const fieldsGrid={display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,.9fr) minmax(0,1.15fr) 16px",gap:4,alignItems:"center"};
   const update=(id,field,value)=>setDiffs(v=>v.map(x=>x.id===id?{...x,[field]:value}:x));
   const formatRate=v=>{const raw=String(v??"").replace(/[^0-9-]/g,"");if(!raw||raw==="-")return raw;const neg=raw.startsWith("-");const digits=raw.replace(/-/g,"");return (neg?"-":"")+digits.replace(/\B(?=(\d{3})+(?!\d))/g," ");};
   const add=(base)=>setDiffs(v=>[...v,{id:Date.now()+"-"+Math.random(),leg:"",base,diff:"",comment:""}]);
-  return <div style={{padding:12,borderTop:"1px solid #284363"}}>
-    <div style={{display:"flex",gap:7,alignItems:"center",marginBottom:12}}>
+  const renameSection=(key,value)=>setSections(prev=>({...prev,titles:{...(prev?.titles||{}),[key]:value}}));
+  const addSection=()=>{
+    if(!sectionsReady||!diffsReady)return;
+    const key="diff_section_"+Date.now()+"_"+Math.random().toString(36).slice(2,8);
+    newSectionInput.current=key;
+    setSections(prev=>({...prev,custom:[...(Array.isArray(prev?.custom)?prev.custom:[]),{key,label:"New route"}]}));
+  };
+  useEffect(()=>{
+    if(!newSectionInput.current)return;
+    const el=document.getElementById("tce-diff-title-"+newSectionInput.current);
+    if(el){el.focus();el.select();newSectionInput.current=null;}
+  },[sections]);
+  function editNote(n){
+    setExpandedNote(n.id);
+    setEditingNote({id:n.id,subject:String(n.subject??""),body:String(n.body??"")});
+  }
+  function saveEditedNote(){
+    if(!notesReady||!editingNote?.subject.trim()||!editingNote?.body.trim())return;
+    const draft=editingNote;
+    setNotes(v=>v.map(n=>n.id===draft.id?{...n,subject:draft.subject.trim(),body:draft.body.trim()}:n));
+    setEditingNote(null);
+  }
+  return <div className="tce-diff-workbench" style={{padding:12,borderTop:"1px solid #284363",containerType:"inline-size"}}>
+    <style>{`
+      @container (max-width:480px){.tce-diff-workbench .tce-diff-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+      @container (max-width:300px){.tce-diff-workbench .tce-diff-grid{grid-template-columns:minmax(0,1fr)!important}}
+      .tce-diff-workbench .tce-diff-title:hover,.tce-diff-workbench .tce-diff-title:focus{border-color:#4489e7!important;background:#0b203a!important}
+    `}</style>
+    <div style={{display:"flex",gap:7,alignItems:"center",marginBottom:12,flexWrap:"wrap"}}>
       <button onClick={()=>setTab("differentials")} style={{...btn(tab==="differentials"),fontSize:13}}>Route Differentials</button>
       <button onClick={()=>setTab("notes")} style={{...btn(tab==="notes"),fontSize:13}}>Market Notes, Diffs and TCE ({notes.length})</button>
+      {tab==="differentials"&&<button type="button" disabled={!sectionsReady||!diffsReady} onClick={addSection} title="Add a route differential section" aria-label="Add route section" style={{...btn(),marginLeft:"auto",fontSize:16,lineHeight:1,padding:"6px 10px",color:"#79c0ff"}}>＋</button>}
     </div>
-    {tab==="differentials"?<div style={{display:"grid",gridTemplateColumns:"repeat(4,minmax(0,1fr))",gap:9,overflowX:"auto"}}>
-      {groups.map(r=><div key={r.key} style={{minWidth:190,border:"1px solid #284363",borderRadius:6,overflow:"hidden"}}>
-        <div style={{padding:"9px 8px",fontSize:12,fontWeight:700,color:"#e4efff",background:"#14253e"}}>{r.label}</div>
-        <div style={{display:"grid",gridTemplateColumns:"1fr 82px 1fr 20px",gap:4,padding:"7px 5px",color:"#88a9d1",fontSize:10,fontWeight:700}}><span>Additional leg</span><span>Rate</span><span>Comment</span><span/></div>
-        {diffs.filter(d=>d.base===r.key).map(d=><div key={d.id} style={{display:"grid",gridTemplateColumns:"1fr 82px 1fr 20px",gap:4,padding:"3px 5px",alignItems:"center"}}>
+    {tab==="differentials"?<div className="tce-diff-grid" style={grid}>
+      {groups.map(r=><div key={r.key} style={card}>
+        <div style={{padding:"5px 7px",background:"#14253e"}}>
+          <input id={"tce-diff-title-"+r.key} className="tce-diff-title" aria-label={"Route section title: "+(titles[r.key]??r.label)} title="Edit route section title" value={titles[r.key]??r.label} placeholder="Route section title" disabled={!sectionsReady} onChange={e=>renameSection(r.key,e.target.value)} style={{...input,background:"transparent",border:"1px solid transparent",fontSize:12,fontWeight:700,color:"#e4efff",padding:"4px 3px"}}/>
+        </div>
+        <div style={{...fieldsGrid,padding:"7px 5px",color:"#88a9d1",fontSize:10,fontWeight:700}}><span>Additional leg</span><span>Rate</span><span>Comment</span><span/></div>
+        {diffs.filter(d=>d.base===r.key).map(d=><div key={d.id} style={{...fieldsGrid,padding:"3px 5px"}}>
           <input aria-label="Additional leg" value={d.leg} onChange={e=>update(d.id,"leg",e.target.value)} style={input}/>
           <input aria-label="Rate" inputMode="numeric" value={formatRate(d.diff)} onChange={e=>update(d.id,"diff",e.target.value.replace(/[^0-9-]/g,""))} style={{...input,textAlign:"right"}}/>
           <input aria-label="Comment" value={d.comment} onChange={e=>update(d.id,"comment",e.target.value)} style={input}/>
-          <button title="Delete leg" onClick={()=>setPendingDelete({type:"diff",id:d.id,label:d.leg||"this leg"})} style={{border:0,background:"transparent",color:"#ef7474",cursor:"pointer",fontSize:16}}>×</button>
+          <button title="Delete leg" onClick={()=>setPendingDelete({type:"diff",id:d.id,label:d.leg||"this leg"})} style={{...iconBtn,color:"#ef7474",padding:0}}>×</button>
         </div>)}
         <button disabled={!diffsReady} onClick={()=>add(r.key)} style={{...btn(),margin:"8px 5px",padding:"5px 9px",fontSize:10}}>+ Add leg</button>
       </div>)}
     </div>:<>
-      <div style={{display:"grid",gridTemplateColumns:"1fr 2fr auto",gap:6,marginBottom:9}}>
+      <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,2fr) auto",gap:6,marginBottom:9}}>
         <input placeholder="Trade / subject" value={subject} onChange={e=>setSubject(e.target.value)} style={input}/>
         <textarea placeholder="Paste contract or market differential text..." value={body} onChange={e=>setBody(e.target.value)} style={{...input,minHeight:48}}/>
         <button disabled={!notesReady||!subject.trim()||!body.trim()} onClick={()=>{setNotes(v=>[{id:Date.now(),subject:subject.trim(),body:body.trim()},...v]);setSubject("");setBody("")}} style={btn()}>Save note</button>
       </div>
-      <div style={{display:"flex",flexWrap:"wrap",gap:7}}>{notes.map(n=><div key={n.id} style={{border:"1px solid #284363",padding:7,borderRadius:5,maxWidth:350}}>
-        <div style={{display:"flex",gap:6,alignItems:"center"}}><button onClick={()=>setExpandedNote(v=>v===n.id?null:n.id)} title={n.body.slice(0,180)} style={{...btn(expandedNote===n.id),textAlign:"left"}}>{n.subject}</button><button title="Delete note" onClick={()=>setPendingDelete({type:"note",id:n.id,label:n.subject})} style={{background:"none",border:0,color:"#ef7474",cursor:"pointer",fontSize:17}}>×</button></div>
-        {expandedNote===n.id&&<div style={{whiteSpace:"pre-wrap",fontSize:11,color:"#b8cee9",paddingTop:8}}>{n.body}</div>}
-      </div>)}</div>
+      <div className="tce-diff-grid" style={grid}>{notes.map(n=>{
+        const editing=editingNote?.id===n.id;
+        const expanded=expandedNote===n.id;
+        return <div key={n.id} style={{...card,padding:7}}>
+          {editing?<div style={{display:"flex",flexDirection:"column",gap:7}}>
+            <input aria-label="Edit note title" value={editingNote.subject} onChange={e=>setEditingNote(v=>({...v,subject:e.target.value}))} style={{...input,fontWeight:700}} autoFocus/>
+            <textarea aria-label="Edit note content" value={editingNote.body} onChange={e=>setEditingNote(v=>({...v,body:e.target.value}))} style={{...input,minHeight:180,resize:"vertical",lineHeight:1.5}}/>
+            <div style={{display:"flex",justifyContent:"flex-end",gap:5,flexWrap:"wrap"}}>
+              <button onClick={()=>setEditingNote(null)} style={{...btn(),padding:"5px 8px"}}>Cancel</button>
+              <button disabled={!notesReady||!editingNote.subject.trim()||!editingNote.body.trim()} onClick={saveEditedNote} style={{...btn(true),padding:"5px 8px"}}>Save</button>
+            </div>
+          </div>:<>
+            <div style={{display:"flex",gap:4,alignItems:"center"}}>
+              <button onClick={()=>setExpandedNote(v=>v===n.id?null:n.id)} title={String(n.body??"").slice(0,180)} aria-expanded={expanded} style={{...btn(expanded),flex:1,minWidth:0,textAlign:"left",overflowWrap:"anywhere",padding:"6px 8px"}}>{n.subject}</button>
+              <button title="Edit note" aria-label={"Edit "+n.subject} disabled={!notesReady||!!editingNote} onClick={()=>editNote(n)} style={iconBtn}>✎</button>
+              <button title="Delete note" onClick={()=>setPendingDelete({type:"note",id:n.id,label:n.subject})} style={{...iconBtn,color:"#ef7474"}}>×</button>
+            </div>
+            {expanded&&<div style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontSize:11,color:"#b8cee9",paddingTop:8,lineHeight:1.5}}>{n.body}</div>}
+          </>}
+        </div>;
+      })}</div>
     </>}
     {pendingDelete&&<div style={{marginTop:12,padding:12,border:"1px solid #a53c46",borderRadius:6,background:"#26151c"}}>
       <div style={{fontSize:12,color:"#ffd2d2",marginBottom:9}}>Delete <b>{pendingDelete.label}</b>? This cannot be undone.</div>
-      <div style={{display:"flex",justifyContent:"flex-end",gap:8}}><button onClick={()=>setPendingDelete(null)} style={btn()}>Cancel</button><button onClick={()=>{if(pendingDelete.type==="note")setNotes(v=>v.filter(x=>x.id!==pendingDelete.id));else setDiffs(v=>v.filter(x=>x.id!==pendingDelete.id));setPendingDelete(null)}} style={{...btn(),background:"#a52231",borderColor:"#db4453",color:"white"}}>Delete</button></div>
+      <div style={{display:"flex",justifyContent:"flex-end",gap:8}}><button onClick={()=>setPendingDelete(null)} style={btn()}>Cancel</button><button onClick={()=>{if(pendingDelete.type==="note"){setNotes(v=>v.filter(x=>x.id!==pendingDelete.id));if(editingNote?.id===pendingDelete.id)setEditingNote(null);if(expandedNote===pendingDelete.id)setExpandedNote(null);}else setDiffs(v=>v.filter(x=>x.id!==pendingDelete.id));setPendingDelete(null)}} style={{...btn(),background:"#a52231",borderColor:"#db4453",color:"white"}}>Delete</button></div>
     </div>}
-    {(diffsError||notesError||!diffsReady||!notesReady)&&<div style={{fontSize:10,color:diffsError||notesError?"#ff8585":"#748da9",marginTop:9}}>{diffsError||notesError?"Supabase: "+(diffsError||notesError):"Loading shared data…"}</div>}
+    {(diffsError||notesError||sectionsError||!diffsReady||!notesReady||!sectionsReady)&&<div style={{fontSize:10,color:diffsError||notesError||sectionsError?"#ff8585":"#748da9",marginTop:9}}>{diffsError||notesError||sectionsError?"Supabase: "+(diffsError||notesError||sectionsError):"Loading shared data…"}</div>}
   </div>;
 }
 
